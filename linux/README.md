@@ -121,3 +121,49 @@ Linux 上替换正在运行的可执行文件不会影响已启动进程（旧 i
 
 本工具在两者基础上增加了多目标扫描、备份/还原、状态查询和 systemd 定时自动修复。
 macOS 桌面包构建（`build-hakimi.sh`）不受影响。
+
+---
+
+## Linux 免 TUN 独立代理与桌面直启 (`agy-proxy`)
+
+> 傻瓜式 3 步上手文档与命令速查表见：[`linux/PROXY_GUIDE.md`](PROXY_GUIDE.md)。
+
+参考 [WhiteBr1ck/agy-powertools](https://github.com/WhiteBr1ck/agy-powertools) 的免 TUN 独立代理设计，提供零外部依赖（仅 Python 3 标准库）的 Linux 启动与检测脚本 `linux/agy-proxy.py`（包装脚本 `linux/agy-proxy.sh`）：
+
+- **多协议支持**：`http://`、`https://`、`socks5://`、`socks5h://`（支持可选 `user:pass@` 认证与 IPv6，日志与状态输出自动脱敏凭据）。
+- **自动检测本机代理**：并发检测 GNOME / Deepin (DDE) / KDE 系统代理、WSL2 宿主代理、环境变量及常见本地代理端口（`7897 / 7890 / 10808 / 10809 / 1080 / 20171`），排序推荐可用地址。
+- **端到端连通性测试**：校验 TCP 端口 + HTTP/HTTPS `CONNECT` 或 SOCKS5 (RFC 1928/1929) 隧道握手 + 目标 `https://daily-cloudcode-pa.googleapis.com/` TLS/HTTP 延迟。
+- **强制 HTTP/1.1**：默认注入 `GODEBUG=http2client=0`，禁用 Go `net/http` HTTP/2 长连接复用，缓解经代理停顿后的 `Post: EOF` 断连（可用 `--no-force-http1` 关闭）。
+- **桌面直启与 `agy` 无感接管**：自动发现 Linux Antigravity 桌面端，清洗 Electron 环境变量并注入代理环境与 Chromium `--proxy-server` / `--proxy-bypass-list`（自动将 `socks5h://` 映射为 `socks5://` 并剥离命令行凭据），支持生成 `.desktop` 快捷方式及兼容 `hakimi-linux.py` `agy.real` 约定的 CLI 包装器。
+
+### 常用命令
+
+```bash
+# 1. 自动检测本机代理并测试连通性（加 --save 自动保存推荐代理到 ~/.config/hakimi-linux/proxy.json）
+python3 linux/agy-proxy.py detect --save
+
+# 2. 手动测试指定代理（支持 http:// https:// socks5:// socks5h://）
+python3 linux/agy-proxy.py test http://127.0.0.1:7897
+python3 linux/agy-proxy.py test socks5://127.0.0.1:7890
+
+# 3. 手动保存代理配置（含绕过规则与强制 HTTP/1.1）
+python3 linux/agy-proxy.py config --proxy http://127.0.0.1:7897 --force-http1 --bypass '.corp.local'
+
+# 4. 带独立代理运行 agy CLI（未固定地址时自动检测本机代理）
+python3 linux/agy-proxy.py agy -- --version
+# 或安装 ~/.local/bin/agy 包装器（原文件自动备份为 agy.real，兼容 hakimi-linux.py 地区解锁）
+python3 linux/agy-proxy.py install-wrapper
+python3 linux/agy-proxy.py uninstall-wrapper
+
+# 5. 在当前终端会话导出 / 清除代理环境变量
+eval "$(python3 linux/agy-proxy.py env)"
+eval "$(python3 linux/agy-proxy.py env --unset)"
+
+# 6. 桌面直启 Linux Antigravity（支持 --dry-run 预览、--restart 重启旧实例、--debug-port）
+python3 linux/agy-proxy.py desktop --dry-run
+python3 linux/agy-proxy.py desktop --restart
+
+# 7. 安装 / 卸载 Linux 应用菜单与桌面直启 .desktop 快捷方式
+python3 linux/agy-proxy.py install-desktop --desktop-shortcut
+python3 linux/agy-proxy.py uninstall-desktop
+```
