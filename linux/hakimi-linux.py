@@ -8,8 +8,9 @@
      （x86-64 的 cmp/jne 与 arm64 的 cmp/b.ne），把条件跳转改写成无条件跳转；
   3. allowedTiers 分支保持原样，不写死 SHA-256 或固定偏移。
 
-只处理 Linux ELF64（x86-64 / arm64，PIE 与非 PIE）；不修改提示词、
-不注入外发请求拦截、不触碰桌面端 Antigravity 安装目录。
+只处理 Linux ELF64（x86-64 / arm64，PIE 与非 PIE）；自动扫描 `agy` CLI、
+hub server 与桌面版 Antigravity `language_server`；不修改提示词、
+不注入外发请求拦截、严禁触碰 macOS 官方 `/Applications/Antigravity.app`。
 
 用法:
     ./hakimi-linux.py [status]                  # 只读检查（默认）
@@ -41,6 +42,12 @@ from datetime import datetime, timezone
 TOOL_VERSION = "1.0.0"
 HUB_DIR_NAME = ".antigravity-hub-server"
 SERVICE_NAME = "hakimi-linux"
+LANGUAGE_SERVER_NAMES = (
+    "language_server",
+    "language_server_linux",
+    "language_server_linux_x64",
+    "language_server_linux_arm64",
+)
 
 
 class PatchError(Exception):
@@ -59,6 +66,53 @@ REGION_FUNCS = (
     "authclient.checkFreeTierEligibility",
     "authclient.ValidateAndOnboardAccount",
 )
+ELIGIBILITY_FUNC = "authclient.checkFreeTierEligibility"
+X64_ELIGIBILITY_STUB = bytes((0x31, 0xC0, 0x31, 0xDB, 0xC3))  # xor eax, eax; xor ebx, ebx; ret
+A64_ELIGIBILITY_STUB = b"".join(struct.pack("<I", w) for w in (0xAA1F03E0, 0xAA1F03E1, 0xD65F03C0))  # mov x0, xzr; mov x1, xzr; ret
+
+
+def get_eligibility_stub_bytes(arch):
+    return A64_ELIGIBILITY_STUB if arch == "arm64" else X64_ELIGIBILITY_STUB
+
+
+def has_eligibility_free_tie_anchor(b, fn_s, fn_e, arch):
+    if fn_s < 0 or fn_e > len(b):
+        return False
+    if arch == "arm64":
+        return any((struct.unpack_from("<I", b, p)[0] & 0x7FFFFFE0) == 0x528E4CC0 for p in range(fn_s, fn_e - 3, 4))
+    return b.find(FREE_TIE, fn_s, fn_e) >= 0
+
+
+def analyze_eligibility_stub(b, fn_s, fn_e, arch, fn_name=ELIGIBILITY_FUNC):
+    stub = get_eligibility_stub_bytes(arch)
+    fn_e = min(len(b), fn_e)
+    if fn_s < 0 or fn_e - fn_s < len(stub):
+        return {
+            "ok": False,
+            "status": "function_too_small",
+            "arch": arch,
+            "error": f"{fn_name} 函数体过短，无法安全写入入口短路补丁",
+        }
+    if not has_eligibility_free_tie_anchor(b, fn_s, fn_e, arch):
+        return {
+            "ok": False,
+            "status": "pattern_missing",
+            "arch": arch,
+            "error": f"{fn_name} 中找不到 free-tier 字面量锚点，拒绝写入入口短路补丁",
+        }
+    cur = bytes(b[fn_s:fn_s + len(stub)])
+    return {
+        "ok": True,
+        "strategy": "eligibility-stub",
+        "arch": arch,
+        "status": "patched" if cur == stub else "unpatched",
+        "cmp_offset": None,
+        "branch_offset": fn_s,
+        "target_offset": None,
+        "current_bytes": cur,
+        "patched_bytes": stub,
+        "allowed_tiers": 0,
+    }
 
 
 def sxt(val, bits):
@@ -585,6 +639,36 @@ def select_region_candidate(evaluated):
         None,
     )
     return hard if hard is not None else evaluated[0]
+
+
+def evaluate_region_candidates(b, container, present):
+    arch = container["arch"]
+    text_off = max(0, container["text_off"])
+    evaluated = []
+    for sym, fn in present:
+        fn_s, fn_e = max(text_off, fn["fn_start"]), min(len(b), fn["fn_end"])
+        if fn_e <= fn_s + 24:
+            reg = {"ok": False, "status": "function_too_small", "error": "函数体过短，无法安全匹配"}
+        else:
+            reg = analyze_region_a64(b, fn_s, fn_e, sym) if arch == "arm64" else analyze_region_x64(b, fn_s, fn_e, sym)
+        evaluated.append((sym, fn, reg))
+    sym, fn, reg = select_region_candidate(evaluated)
+    if not reg.get("ok") and reg.get("status") in ("pattern_missing", "function_too_small"):
+        chk = next(((s, f) for s, f in present if is_check_free_tier_fn(s)), None)
+        if chk is not None:
+            csym, cfn = chk
+            cfn_s, cfn_e = max(text_off, cfn["fn_start"]), min(len(b), cfn["fn_end"])
+            stub_reg = analyze_eligibility_stub(b, cfn_s, cfn_e, arch, cfn["name"])
+            if stub_reg.get("ok"):
+                return csym, cfn, stub_reg
+    return sym, fn, reg
+
+
+def verify_region_patch(b, arch, sym, fn, reg, text_off=0):
+    fn_s, fn_e = max(max(0, text_off), fn["fn_start"]), min(len(b), fn["fn_end"])
+    if reg.get("strategy") == "eligibility-stub":
+        return analyze_eligibility_stub(b, fn_s, fn_e, arch, fn["name"])
+    return analyze_region_a64(b, fn_s, fn_e, sym) if arch == "arm64" else analyze_region_x64(b, fn_s, fn_e, sym)
 # === END REGION_UNLOCK_CORE ===
 
 
@@ -627,21 +711,7 @@ def analyze(data):
             "error": f"{' / '.join(REGION_FUNCS)} 不在符号表中（可能已被重构或裁剪）",
         }
 
-    evaluated = []
-    for sym, fn in present:
-        fn_s = max(container["text_off"], fn["fn_start"])
-        fn_e = min(len(data), fn["fn_end"])
-        if fn_e <= fn_s + 24:
-            region = {"ok": False, "status": "function_too_small", "error": "函数体过短，无法安全匹配"}
-        else:
-            region = (
-                analyze_region_a64(data, fn_s, fn_e, sym)
-                if container["arch"] == "arm64"
-                else analyze_region_x64(data, fn_s, fn_e, sym)
-            )
-        evaluated.append((sym, fn, region))
-
-    _sym, fn, region = select_region_candidate(evaluated)
+    _sym, fn, region = evaluate_region_candidates(data, container, present)
     result = {
         "format": "ELF64",
         "arch": container["arch"],
@@ -733,10 +803,166 @@ def hub_candidates():
         return []
     out = []
     for entry in sorted(os.listdir(root)):
-        for name in ("language_server", "language_server_linux", "language_server_linux_x64", "language_server_linux_arm64"):
+        for name in LANGUAGE_SERVER_NAMES:
             p = os.path.join(root, entry, name)
             if os.path.isfile(p):
                 out.append(p)
+    return out
+
+
+def _desktop_ls_paths_for_root(candidate_path):
+    if not candidate_path:
+        return []
+    expanded = os.path.abspath(os.path.expanduser(candidate_path))
+    if os.path.isfile(expanded):
+        base = os.path.basename(expanded)
+        if base in LANGUAGE_SERVER_NAMES:
+            return [expanded]
+        app_root = os.path.dirname(os.path.realpath(expanded))
+    else:
+        app_root = expanded
+    if not os.path.isdir(app_root):
+        return []
+    out = []
+    for rel_dir in (("resources", "bin"), ("resources", "app", "extensions", "antigravity", "bin")):
+        bin_dir = os.path.join(app_root, *rel_dir)
+        for name in LANGUAGE_SERVER_NAMES:
+            p = os.path.join(bin_dir, name)
+            if os.path.isfile(p):
+                out.append(p)
+    return out
+
+
+def _desktop_roots_from_xdg_entries(home):
+    out = []
+    app_dirs = (
+        os.path.join(home, ".local", "share", "applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    )
+    for app_dir in app_dirs:
+        if not os.path.isdir(app_dir):
+            continue
+        try:
+            names = sorted(os.listdir(app_dir))
+        except OSError:
+            continue
+        for fname in names:
+            if not fname.endswith(".desktop"):
+                continue
+            fpath = os.path.join(app_dir, fname)
+            try:
+                if os.path.getsize(fpath) > 65536:
+                    continue
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+            except OSError:
+                continue
+            if "antigravity" not in txt.lower() and "antigravity" not in fname.lower():
+                continue
+            for line in txt.splitlines():
+                if not line.startswith("Exec="):
+                    continue
+                try:
+                    tokens = shlex.split(line[5:].strip())
+                except ValueError:
+                    continue
+                exe_tok = next((t for t in tokens if t != "env" and "=" not in t), None)
+                if not exe_tok or "antigravity" not in os.path.basename(exe_tok).lower():
+                    continue
+                exe_path = os.path.expanduser(exe_tok)
+                if not os.path.isabs(exe_path):
+                    exe_path = shutil.which(exe_path) or ""
+                if exe_path and os.path.exists(exe_path):
+                    out.append(os.path.dirname(os.path.realpath(exe_path)))
+    return out
+
+
+def _desktop_ls_from_logs(home):
+    out = []
+    cfg_roots = []
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_cfg:
+        cfg_roots.append(os.path.abspath(os.path.expanduser(xdg_cfg)))
+    cfg_roots.append(os.path.join(home, ".config"))
+    for cfg_root in cfg_roots:
+        log_path = os.path.join(cfg_root, "Antigravity", "logs", "main.log")
+        if not os.path.isfile(log_path):
+            continue
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as fh:
+                lines = fh.readlines()[-2000:]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            idx = line.find("Spawning:")
+            if idx < 0:
+                continue
+            rest = line[idx + len("Spawning:"):].strip()
+            if not rest:
+                continue
+            candidate = rest.split()[0]
+            if os.path.basename(candidate) in LANGUAGE_SERVER_NAMES and os.path.isfile(candidate):
+                out.append(candidate)
+    return out
+
+
+def _desktop_ls_from_proc():
+    if os.environ.get("HAKIMI_LINUX_NO_PROC") == "1" or not os.path.isdir("/proc"):
+        return []
+    out = []
+    my_uid = os.getuid()
+    is_root = os.geteuid() == 0
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return out
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        pdir = f"/proc/{pid}"
+        try:
+            if not is_root and os.stat(pdir).st_uid != my_uid:
+                continue
+            exe = os.readlink(f"{pdir}/exe")
+        except OSError:
+            continue
+        if exe.endswith(" (deleted)"):
+            exe = exe[: -len(" (deleted)")]
+        base = os.path.basename(exe)
+        if base in LANGUAGE_SERVER_NAMES and os.path.isfile(exe):
+            parent_dir = os.path.dirname(exe)
+            res_dir = os.path.dirname(parent_dir)
+            if (os.path.basename(parent_dir) == "bin" and os.path.basename(res_dir) == "resources") or "/resources/bin/" in exe:
+                out.append(exe)
+        elif base == "antigravity":
+            out.extend(_desktop_ls_paths_for_root(os.path.dirname(exe)))
+    return out
+
+
+def desktop_candidates():
+    home = home_dir()
+    out = []
+    roots = [
+        os.environ.get("ANTIGRAVITY_DESKTOP_BIN"),
+        os.environ.get("ANTIGRAVITY_BIN"),
+        os.path.join(home, ".local", "share", "antigravity"),
+        os.path.join(home, ".local", "opt", "antigravity"),
+        os.path.join(home, "Applications", "Antigravity"),
+        "/opt/antigravity",
+        "/opt/Antigravity",
+        "/usr/share/antigravity",
+        "/usr/lib/antigravity",
+        "/usr/local/lib/antigravity",
+    ]
+    which_ag = shutil.which("antigravity")
+    if which_ag:
+        roots.append(os.path.realpath(which_ag))
+    roots.extend(_desktop_roots_from_xdg_entries(home))
+    for root in roots:
+        out.extend(_desktop_ls_paths_for_root(root))
+    out.extend(_desktop_ls_from_logs(home))
+    out.extend(_desktop_ls_from_proc())
     return out
 
 
@@ -771,6 +997,8 @@ def discover_targets(args):
             paths.extend(agy_candidates())
         if not args.no_hub:
             paths.extend(hub_candidates())
+        if not getattr(args, "no_desktop", False):
+            paths.extend(desktop_candidates())
 
     targets = []
     for path in dedupe_paths(paths):
@@ -1090,7 +1318,7 @@ def cmd_patch(args):
 
     pids = running_pids(changed_paths)
     if pids and not quiet:
-        print("\n提示: 以下 language_server 仍在运行旧进程，重启 agy / 重新连接后补丁才会生效：")
+        print("\n提示: 以下 language_server 仍在运行旧进程，请退出并重启桌面端 Antigravity / agy / 重新连接后补丁才会生效：")
         for real, plist in pids.items():
             print(f"  PID {','.join(str(p) for p in plist)}  {real}")
 
@@ -1313,6 +1541,7 @@ def build_parser():
     common.add_argument("--glob", action="append", default=[], metavar="PATTERN", help="额外按 glob 匹配目标（可重复）")
     common.add_argument("--no-cli", action="store_true", help="不自动扫描 agy CLI")
     common.add_argument("--no-hub", action="store_true", help="不自动扫描 ~/.antigravity-hub-server")
+    common.add_argument("--no-desktop", action="store_true", help="不自动扫描 Linux 桌面版 Antigravity language_server")
     common.add_argument("--json", action="store_true", help="输出 JSON")
     common.add_argument("--quiet", action="store_true", help="只输出错误")
 
@@ -1351,7 +1580,7 @@ def main(argv=None):
     command = args.command or "status"
     if command == "status":
         # 没有子命令时补齐默认值
-        for key, val in (("binary", []), ("glob", []), ("no_cli", False), ("no_hub", False), ("json", False), ("quiet", False)):
+        for key, val in (("binary", []), ("glob", []), ("no_cli", False), ("no_hub", False), ("no_desktop", False), ("json", False), ("quiet", False)):
             if not hasattr(args, key):
                 setattr(args, key, val)
         return cmd_status(args)

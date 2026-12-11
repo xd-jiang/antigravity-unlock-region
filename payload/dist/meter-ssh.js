@@ -19,7 +19,7 @@ const {
   readCString,
   scanGopclntabBySuffix,
   analyzeArm64RegionInRange,
-  selectRegionUnlockCandidate,
+  selectRegionUnlockWithStubFallback,
 } = require('./binary-utils');
 
 const TARGET_REGION_FUNC = 'authclient.ValidateAndOnboardAccount';
@@ -505,7 +505,10 @@ function analyzeElfRegionUnlock(filePathOrBuf) {
         : analyzeX64RegionInRange(buf, fnStart, fnEnd, fn.name);
     return { suffix, result: res };
   });
-  const res = selectRegionUnlockCandidate(candidateResults);
+  const res = selectRegionUnlockWithStubFallback(buf, candidateResults, candidateFns, {
+    minOff: elf.textOff,
+    arch: elf.arch,
+  });
   return { ...res, format: 'ELF64', goTextSource: goInfo.goTextSource, sha256 };
 }
 
@@ -516,8 +519,34 @@ function patchElfBuffer(inputBuf) {
   let modified = false;
 
   if (reg.ok && reg.status === 'unpatched') {
+    if (
+      !Buffer.isBuffer(reg.patchedBytes) ||
+      reg.patchedBytes.length === 0 ||
+      !Number.isInteger(reg.branchOffset) ||
+      reg.branchOffset < 0 ||
+      reg.branchOffset + reg.patchedBytes.length > buf.length ||
+      (Buffer.isBuffer(reg.currentBytes) &&
+        reg.currentBytes.length === reg.patchedBytes.length &&
+        !buf.subarray(reg.branchOffset, reg.branchOffset + reg.currentBytes.length).equals(reg.currentBytes))
+    ) {
+      return {
+        ok: false,
+        modified: false,
+        buffer: Buffer.from(inputBuf),
+        region: { ok: false, code: 'REGION_SITE_CHANGED', error: 'ELF 地区分支指令与分析结果不一致，停止写入' },
+      };
+    }
     reg.patchedBytes.copy(buf, reg.branchOffset);
-    regionResult = { ...reg, status: 'patched', changed: true };
+    const verified = analyzeElfRegionUnlock(buf);
+    if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== reg.branchOffset) {
+      return {
+        ok: false,
+        modified: false,
+        buffer: Buffer.from(inputBuf),
+        region: { ok: false, code: 'REGION_VERIFY_FAILED', error: 'ELF 地区补丁内存校验失败，未写入磁盘' },
+      };
+    }
+    regionResult = { ...reg, status: 'patched', changed: true, sha256: verified.sha256 };
     modified = true;
   } else if (reg.ok) {
     regionResult = { ...reg, changed: false };
@@ -576,21 +605,16 @@ def main():
     present = [(t, funcs[t]) for t in REGION_FUNCS if t in funcs]
     if not present:
         raise RuntimeError("ValidateAndOnboardAccount / checkFreeTierEligibility not found")
-    evaluated = []
-    for t, fn in present:
-        fn_s, fn_e = max(container["text_off"], fn["fn_start"]), min(len(data), fn["fn_end"])
-        if fn_e <= fn_s + 24:
-            reg = {"ok": False, "status": "function_too_small"}
-        else:
-            reg = analyze_region_a64(data, fn_s, fn_e, t) if arch == "arm64" else analyze_region_x64(data, fn_s, fn_e, t)
-        evaluated.append((t, fn, reg))
-    _sym, _fn, reg = select_region_candidate(evaluated)
+    sym, fn, reg = evaluate_region_candidates(data, container, present)
     if not reg.get("ok"):
         raise RuntimeError(reg.get("error") or "region free-tier branch not found")
     reg_off, reg_st, reg_bytes = reg["branch_offset"], reg["status"], reg["patched_bytes"]
     changed = False
     if not analyze_only and reg_st == "unpatched":
         data[reg_off:reg_off + len(reg_bytes)] = reg_bytes
+        verify = verify_region_patch(data, arch, sym, fn, reg, text_off=max(0, container["text_off"]))
+        if not verify.get("ok") or verify["branch_offset"] != reg_off or verify["status"] != "patched":
+            raise RuntimeError(verify.get("error") or "region patch verification failed")
         changed = True
     if not analyze_only and changed:
         tmp_path = f"{bin_path}.hakimi_tmp.{os.getpid()}"
@@ -602,7 +626,11 @@ def main():
         "ok": True,
         "arch": arch,
         "analyzeOnly": analyze_only,
-        "region": {"status": "patched" if (not analyze_only) else reg_st, "offset": hex(reg_off)},
+        "region": {
+            "status": "patched" if (not analyze_only) else reg_st,
+            "strategy": reg.get("strategy", "branch-bypass"),
+            "offset": hex(reg_off),
+        },
         "changed": changed,
     }))
 
@@ -1161,7 +1189,7 @@ agy_start() {
 }
 
 function buildRemoteBootstrapHookShell(options = {}) {
-  const spec = 'v2|region=1';
+  const spec = 'v3|region=1';
   const pyB64 = Buffer.from(getRemotePythonPatcherSource(), 'utf8').toString('base64');
   const swap = options && options.swap ? options.swap : null;
   const origFns = options && options.origFns && typeof options.origFns === 'object' ? options.origFns : {};

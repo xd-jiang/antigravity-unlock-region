@@ -20,6 +20,115 @@ function isCheckFreeTierFn(fnName) {
   );
 }
 
+// In agy 1.5.28+ Go binaries, checkFreeTierEligibility may be compiled without the legacy
+// `ineligibleTiers` loop or `selected == nil` gate shape. For that fallback case we
+// short-circuit `checkFreeTierEligibility` at entry (`return nil` == "free tier eligible").
+const ELIGIBILITY_STUB_FUNC = 'authclient.checkFreeTierEligibility';
+const REGION_FREE_TIE_BYTES = Buffer.from('667265652d746965', 'hex'); // "free-tie"
+
+// xor eax, eax; xor ebx, ebx; ret  -> nil Go error interface (type, data)
+const X64_ELIGIBILITY_STUB_BYTES = Buffer.from([0x31, 0xc0, 0x31, 0xdb, 0xc3]);
+// mov x0, xzr; mov x1, xzr; ret  -> nil Go error interface (type, data)
+const ARM64_ELIGIBILITY_STUB_WORDS = [0xaa1f03e0, 0xaa1f03e1, 0xd65f03c0];
+const ARM64_ELIGIBILITY_STUB_BYTES = Buffer.from(
+  ARM64_ELIGIBILITY_STUB_WORDS.flatMap((w) => [w & 0xff, (w >> 8) & 0xff, (w >> 16) & 0xff, (w >>> 24) & 0xff])
+);
+
+function getEligibilityStubBytes(arch) {
+  return arch === 'arm64' ? ARM64_ELIGIBILITY_STUB_BYTES : X64_ELIGIBILITY_STUB_BYTES;
+}
+
+function getEligibilityStubWords(arch) {
+  return arch === 'arm64' ? ARM64_ELIGIBILITY_STUB_WORDS.slice() : null;
+}
+
+/**
+ * Require the `free-tier` literal to appear inside the function body so the entry stub
+ * cannot target an unrelated Go symbol.
+ */
+function hasEligibilityFreeTieAnchor(buf, fnStart, fnEnd, arch) {
+  if (!Number.isInteger(fnStart) || !Number.isInteger(fnEnd) || fnStart < 0 || fnEnd > buf.length) return false;
+  if (arch === 'arm64') {
+    for (let p = fnStart; p + 4 <= fnEnd; p += 4) {
+      const w = buf.readUInt32LE(p);
+      if (((w & 0x7fffffe0) >>> 0) === 0x528e4cc0) return true; // movz wN, #0x7266 ("fr")
+    }
+    return false;
+  }
+  const idx = buf.indexOf(REGION_FREE_TIE_BYTES, fnStart);
+  return idx >= fnStart && idx + REGION_FREE_TIE_BYTES.length <= fnEnd;
+}
+
+/**
+ * Fallback strategy for binaries whose free-tier gate no longer matches loop/cbz patterns.
+ * Short-circuits `authclient.checkFreeTierEligibility` at entry (`return nil`).
+ * @param {Buffer} buf
+ * @param {{ fnStart: number, fnEnd: number, fnName?: string|null, arch?: 'arm64'|'x86-64' }} opts
+ */
+function analyzeEligibilityFuncStub(buf, opts = {}) {
+  const arch = opts.arch === 'arm64' ? 'arm64' : 'x86-64';
+  const fnName = opts.fnName || ELIGIBILITY_STUB_FUNC;
+  const fnStart = Number(opts.fnStart);
+  const fnEnd = Math.min(Number(opts.fnEnd), buf.length);
+  const stub = getEligibilityStubBytes(arch);
+
+  if (!Number.isInteger(fnStart) || fnStart < 0 || !Number.isInteger(fnEnd) || fnEnd - fnStart < stub.length) {
+    return {
+      ok: false,
+      status: 'pattern_missing',
+      code: 'FUNCTION_TOO_SMALL',
+      arch,
+      fnName,
+      fnStart,
+      fnEnd,
+      error: `${fnName} 函数体过短，无法安全写入入口短路补丁`,
+    };
+  }
+
+  if (!hasEligibilityFreeTieAnchor(buf, fnStart, fnEnd, arch)) {
+    return {
+      ok: false,
+      status: 'pattern_missing',
+      code: 'PATTERN_NOT_FOUND',
+      arch,
+      fnName,
+      fnStart,
+      fnEnd,
+      hasFreeTieConst: false,
+      error: `${fnName} 中找不到 free-tier 字面量锚点，拒绝写入入口短路补丁`,
+    };
+  }
+
+  const currentBytes = Buffer.from(buf.subarray(fnStart, fnStart + stub.length));
+  const status = currentBytes.equals(stub) ? 'patched' : 'unpatched';
+  const words = getEligibilityStubWords(arch);
+
+  return {
+    ok: true,
+    strategy: 'eligibility-stub',
+    arch,
+    status,
+    fnName,
+    fnStart,
+    fnEnd,
+    cmpOffset: null,
+    branchOffset: fnStart,
+    branchLength: stub.length,
+    relOffsetInFn: 0,
+    targetOffset: null,
+    currentBytes,
+    patchedBytes: Buffer.from(stub),
+    ...(words ? { currentWord: Buffer.from(currentBytes).readUInt32LE(0) >>> 0, patchedWord: words[0] >>> 0 } : {}),
+    hasFreeTieConst: true,
+    allowedTiersCount: 0,
+  };
+}
+
+/** True only for soft pattern/size failures; preserves fail-closed errors like AMBIGUOUS_MATCH. */
+function isEligibilityStubFallbackAllowed(result) {
+  return Boolean(result) && result.ok === false && (result.code === 'PATTERN_NOT_FOUND' || result.code === 'FUNCTION_TOO_SMALL');
+}
+
 function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
@@ -406,9 +515,46 @@ function analyzeArm64RegionInRange(buf, fnStart, fnEnd, fnName) {
   return buildArm64RegionResult(buf, fnName, fnStart, fnEnd, hit.p, hit.p + 4, hit.state, hit.T, allowed.length, hasFreeTieConst);
 }
 
+/**
+ * Select loop/selected-tier candidate first; fall back to `eligibility-stub` only when matching
+ * failed softly and `authclient.checkFreeTierEligibility` has a valid `free-tier` anchor.
+ */
+function selectRegionUnlockWithStubFallback(buf, candidateResults, candidateFns, opts = {}) {
+  let analyzed = selectRegionUnlockCandidate(candidateResults);
+  if (!analyzed.ok && isEligibilityStubFallbackAllowed(analyzed)) {
+    const checkCandidate = candidateFns.find(({ suffix }) => isCheckFreeTierFn(suffix));
+    if (checkCandidate) {
+      const minOff = Number.isInteger(opts.minOff) ? opts.minOff : 0;
+      const fnStart = Math.max(minOff, checkCandidate.fn.fnStart);
+      const fnEnd = Math.min(buf.length, checkCandidate.fn.fnEnd);
+      const stubRes = analyzeEligibilityFuncStub(buf, {
+        fnStart,
+        fnEnd,
+        fnName: checkCandidate.fn.name,
+        arch: opts.arch || 'arm64',
+      });
+      if (stubRes.ok) {
+        analyzed = stubRes;
+      }
+    }
+  }
+  return analyzed;
+}
+
 module.exports = {
   REGION_FUNC_CANDIDATES,
+  ELIGIBILITY_STUB_FUNC,
+  REGION_FREE_TIE_BYTES,
+  X64_ELIGIBILITY_STUB_BYTES,
+  ARM64_ELIGIBILITY_STUB_WORDS,
+  ARM64_ELIGIBILITY_STUB_BYTES,
   isCheckFreeTierFn,
+  getEligibilityStubBytes,
+  getEligibilityStubWords,
+  hasEligibilityFreeTieAnchor,
+  analyzeEligibilityFuncStub,
+  isEligibilityStubFallbackAllowed,
+  selectRegionUnlockWithStubFallback,
   sha256Buffer,
   signExtend,
   readCString,

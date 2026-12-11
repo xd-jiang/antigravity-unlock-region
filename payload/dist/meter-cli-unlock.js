@@ -486,17 +486,29 @@ function applyAgyCliUnlock(options = {}) {
       const hookName = String(pre.regionUnlock.fnName || FUNC_REGION).split('.').pop();
       patchedHooks.push(hookName);
     } else {
-      const { branchOffset, patchedWord, currentWord } = pre.regionUnlock;
+      const { branchOffset, patchedWord, currentWord, patchedBytes, currentBytes } = pre.regionUnlock;
       if (
-        !Number.isInteger(branchOffset) ||
-        branchOffset < 0 ||
-        branchOffset + 4 > buf.length ||
-        !Number.isInteger(patchedWord) ||
-        buf.readUInt32LE(branchOffset) !== currentWord
+        Buffer.isBuffer(patchedBytes) &&
+        patchedBytes.length > 0 &&
+        Buffer.isBuffer(currentBytes) &&
+        currentBytes.length === patchedBytes.length &&
+        Number.isInteger(branchOffset) &&
+        branchOffset >= 0 &&
+        branchOffset + patchedBytes.length <= buf.length &&
+        buf.subarray(branchOffset, branchOffset + currentBytes.length).equals(currentBytes)
       ) {
+        patchedBytes.copy(buf, branchOffset);
+      } else if (
+        Number.isInteger(branchOffset) &&
+        branchOffset >= 0 &&
+        branchOffset + 4 <= buf.length &&
+        Number.isInteger(patchedWord) &&
+        buf.readUInt32LE(branchOffset) === currentWord
+      ) {
+        buf.writeUInt32LE(patchedWord >>> 0, branchOffset);
+      } else {
         return { ok: false, code: 'REGION_SITE_CHANGED', error: 'CLI 地区分支与分析结果不一致，停止处理' };
       }
-      buf.writeUInt32LE(patchedWord >>> 0, branchOffset);
       const verified = analyzeRegionUnlock(buf);
       if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== branchOffset) {
         return { ok: false, code: 'REGION_VERIFY_FAILED', error: 'CLI 地区补丁内存校验失败，停止处理' };

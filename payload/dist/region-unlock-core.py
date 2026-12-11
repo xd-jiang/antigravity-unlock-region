@@ -9,6 +9,53 @@ REGION_FUNCS = (
     "authclient.checkFreeTierEligibility",
     "authclient.ValidateAndOnboardAccount",
 )
+ELIGIBILITY_FUNC = "authclient.checkFreeTierEligibility"
+X64_ELIGIBILITY_STUB = bytes((0x31, 0xC0, 0x31, 0xDB, 0xC3))  # xor eax, eax; xor ebx, ebx; ret
+A64_ELIGIBILITY_STUB = b"".join(struct.pack("<I", w) for w in (0xAA1F03E0, 0xAA1F03E1, 0xD65F03C0))  # mov x0, xzr; mov x1, xzr; ret
+
+
+def get_eligibility_stub_bytes(arch):
+    return A64_ELIGIBILITY_STUB if arch == "arm64" else X64_ELIGIBILITY_STUB
+
+
+def has_eligibility_free_tie_anchor(b, fn_s, fn_e, arch):
+    if fn_s < 0 or fn_e > len(b):
+        return False
+    if arch == "arm64":
+        return any((struct.unpack_from("<I", b, p)[0] & 0x7FFFFFE0) == 0x528E4CC0 for p in range(fn_s, fn_e - 3, 4))
+    return b.find(FREE_TIE, fn_s, fn_e) >= 0
+
+
+def analyze_eligibility_stub(b, fn_s, fn_e, arch, fn_name=ELIGIBILITY_FUNC):
+    stub = get_eligibility_stub_bytes(arch)
+    fn_e = min(len(b), fn_e)
+    if fn_s < 0 or fn_e - fn_s < len(stub):
+        return {
+            "ok": False,
+            "status": "function_too_small",
+            "arch": arch,
+            "error": f"{fn_name} 函数体过短，无法安全写入入口短路补丁",
+        }
+    if not has_eligibility_free_tie_anchor(b, fn_s, fn_e, arch):
+        return {
+            "ok": False,
+            "status": "pattern_missing",
+            "arch": arch,
+            "error": f"{fn_name} 中找不到 free-tier 字面量锚点，拒绝写入入口短路补丁",
+        }
+    cur = bytes(b[fn_s:fn_s + len(stub)])
+    return {
+        "ok": True,
+        "strategy": "eligibility-stub",
+        "arch": arch,
+        "status": "patched" if cur == stub else "unpatched",
+        "cmp_offset": None,
+        "branch_offset": fn_s,
+        "target_offset": None,
+        "current_bytes": cur,
+        "patched_bytes": stub,
+        "allowed_tiers": 0,
+    }
 
 
 def sxt(val, bits):
@@ -535,3 +582,33 @@ def select_region_candidate(evaluated):
         None,
     )
     return hard if hard is not None else evaluated[0]
+
+
+def evaluate_region_candidates(b, container, present):
+    arch = container["arch"]
+    text_off = max(0, container["text_off"])
+    evaluated = []
+    for sym, fn in present:
+        fn_s, fn_e = max(text_off, fn["fn_start"]), min(len(b), fn["fn_end"])
+        if fn_e <= fn_s + 24:
+            reg = {"ok": False, "status": "function_too_small", "error": "函数体过短，无法安全匹配"}
+        else:
+            reg = analyze_region_a64(b, fn_s, fn_e, sym) if arch == "arm64" else analyze_region_x64(b, fn_s, fn_e, sym)
+        evaluated.append((sym, fn, reg))
+    sym, fn, reg = select_region_candidate(evaluated)
+    if not reg.get("ok") and reg.get("status") in ("pattern_missing", "function_too_small"):
+        chk = next(((s, f) for s, f in present if is_check_free_tier_fn(s)), None)
+        if chk is not None:
+            csym, cfn = chk
+            cfn_s, cfn_e = max(text_off, cfn["fn_start"]), min(len(b), cfn["fn_end"])
+            stub_reg = analyze_eligibility_stub(b, cfn_s, cfn_e, arch, cfn["name"])
+            if stub_reg.get("ok"):
+                return csym, cfn, stub_reg
+    return sym, fn, reg
+
+
+def verify_region_patch(b, arch, sym, fn, reg, text_off=0):
+    fn_s, fn_e = max(max(0, text_off), fn["fn_start"]), min(len(b), fn["fn_end"])
+    if reg.get("strategy") == "eligibility-stub":
+        return analyze_eligibility_stub(b, fn_s, fn_e, arch, fn["name"])
+    return analyze_region_a64(b, fn_s, fn_e, sym) if arch == "arm64" else analyze_region_x64(b, fn_s, fn_e, sym)

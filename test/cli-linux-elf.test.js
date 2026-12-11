@@ -1064,3 +1064,87 @@ test('Python region-unlock core is single-sourced, in PAYLOAD_FILES, and synced 
   const coreSrc = fs.readFileSync(path.join(ROOT, 'payload', 'dist', 'region-unlock-core.py'), 'utf8').trimEnd();
   assert.equal(sshMod.getRemotePythonPatcherSource().includes(coreSrc), true);
 });
+
+test('linux/hakimi-linux.py auto-discovers and patches Linux desktop language_server from standard dirs, logs, .desktop, and env', () => {
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status !== 0) return;
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-linux-desktop-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const stateDir = path.join(tmp, 'state');
+    const fx = buildSyntheticLinuxCliX64Pie();
+
+    // 1. Standard user desktop install
+    const stdLs = path.join(homeDir, '.local', 'share', 'antigravity', 'resources', 'bin', 'language_server');
+    // 2. Portable directory referenced by ~/.config/Antigravity/logs/main.log
+    const portableRoot = path.join(tmp, 'shared', 'Antigravity-x64');
+    const portableLs = path.join(portableRoot, 'resources', 'bin', 'language_server');
+    // 3. Portable directory referenced by XDG .desktop Exec=
+    const desktopRoot = path.join(tmp, 'opt-portable');
+    const desktopExe = path.join(desktopRoot, 'antigravity');
+    const desktopLs = path.join(desktopRoot, 'resources', 'bin', 'language_server');
+    // 4. Env var override ANTIGRAVITY_DESKTOP_BIN
+    const envLs = path.join(tmp, 'env-desktop', 'resources', 'bin', 'language_server');
+
+    for (const p of [stdLs, portableLs, desktopLs, envLs]) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, fx.buf, { mode: 0o755 });
+    }
+    fs.writeFileSync(desktopExe, '#!/bin/sh\n', { mode: 0o755 });
+
+    const logFile = path.join(homeDir, '.config', 'Antigravity', 'logs', 'main.log');
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(
+      logFile,
+      `[2026-12-11 10:51:34.986] [info]  Spawning: ${portableLs} --standalone --override_ide_name antigravity\n`,
+      'utf8'
+    );
+
+    const desktopEntry = path.join(homeDir, '.local', 'share', 'applications', 'antigravity.desktop');
+    fs.mkdirSync(path.dirname(desktopEntry), { recursive: true });
+    fs.writeFileSync(
+      desktopEntry,
+      `[Desktop Entry]\nName=Antigravity\nExec="${desktopExe}" --no-sandbox %U\n`,
+      'utf8'
+    );
+
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+      HAKIMI_LINUX_STATE_DIR: stateDir,
+      HAKIMI_LINUX_NO_PROC: '1',
+      AGY_CLI_BIN: '',
+      ANTIGRAVITY_DESKTOP_BIN: envLs,
+    };
+    const pyScript = path.join(ROOT, 'linux', 'hakimi-linux.py');
+
+    // --no-desktop skips all desktop targets
+    const noDesktop = spawnSync('python3', [pyScript, 'status', '--json', '--no-cli', '--no-hub', '--no-desktop'], {
+      encoding: 'utf8',
+      env,
+    });
+    assert.equal(JSON.parse(noDesktop.stdout).targets.length, 0);
+
+    // Default scan discovers all 4 desktop language_server instances
+    const st = spawnSync('python3', [pyScript, 'status', '--json', '--no-cli', '--no-hub'], { encoding: 'utf8', env });
+    assert.equal(st.status, 1);
+    const stJson = JSON.parse(st.stdout);
+    const discovered = new Set(stJson.targets.map((t) => t.real_path));
+    for (const expectedPath of [stdLs, portableLs, desktopLs, envLs]) {
+      assert.equal(discovered.has(fs.realpathSync(expectedPath)), true, `missing ${expectedPath}`);
+    }
+
+    const patchRes = spawnSync('python3', [pyScript, 'patch', '--json', '--no-cli', '--no-hub'], { encoding: 'utf8', env });
+    assert.equal(patchRes.status, 0, patchRes.stderr + patchRes.stdout);
+    const patchJson = JSON.parse(patchRes.stdout);
+    assert.equal(patchJson.ok, true);
+    assert.equal(patchJson.results.filter((r) => r.changed).length, 4);
+
+    const post = spawnSync('python3', [pyScript, 'status', '--json', '--no-cli', '--no-hub'], { encoding: 'utf8', env });
+    assert.equal(post.status, 0, post.stdout);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -1,9 +1,10 @@
 # hakimi-linux
 
-Linux 版 Antigravity 地区解锁工具，作用于两类 ELF64 二进制：
+Linux 版 Antigravity 地区解锁工具，作用于三类 ELF64 二进制：
 
 - `agy` CLI（默认探测 `~/.local/bin/agy`、`$PATH` 等）
 - `~/.antigravity-hub-server/bin/<ver>-<arch>/language_server`（agy CLI / Remote SSH 实际使用的语言服务）
+- Linux 桌面版 Antigravity 内置 `language_server`（标准安装目录、`.desktop` / `$PATH`、日志 `main.log` 与运行中进程自动发现）
 
 原理与 macOS 版一致：解析 Go `.gopclntab` 符号表定位
 `authclient.ValidateAndOnboardAccount`，自适应匹配 `ineligibleTiers` 的
@@ -12,6 +13,14 @@ Linux 版 Antigravity 地区解锁工具，作用于两类 ELF64 二进制：
 
 支持 Linux ELF64 `x86-64` / `arm64`，兼容 PIE（通过 `.rela.dyn` 的
 `firstmoduledata` 反推 Go text base）与非 PIE。
+
+`agy 1.5.28+` 将 `free-tier` 校验拆入 `authclient.checkFreeTierEligibility` 后，
+优先匹配前向循环 + `selected-tier` 门控分支；若遇到短跳转 / REX 前缀 `cmpb` /
+数据驱动控制流导致循环与门控均无法安全识别，则自动回落到**抽离函数入口短路**：
+在 `authclient.checkFreeTierEligibility` 入口写入 `return nil`
+（`x86-64`: `31 c0 31 db c3`；`arm64`: `mov x0, xzr; mov x1, xzr; ret`），
+语义等价于「跳过 free-tier 限制」，且仍要求该函数体内含 `free-tier` 字面量锚点
+并拒绝覆盖多分支歧义或 `allowedTiers` 异常修改，否则一律 fail-closed。
 
 ---
 
@@ -49,10 +58,10 @@ python3 linux/hakimi-linux.py patch --glob '~/.antigravity-hub-server/bin/*/lang
 | 类别 | 路径 |
 |------|------|
 | `agy` CLI | `$AGY_CLI_BIN`、`~/.local/bin/agy`、`~/.local/bin/agy.real`（代理 wrapper 场景）、`~/.antigravity/antigravity/bin/agy`、`~/.antigravity/bin/agy`、`~/bin/agy`、`$PATH`、`/usr/local/bin/agy`、`/usr/bin/agy` |
-| `language_server` | `~/.antigravity-hub-server/bin/*/language_server`（所有已下载版本） |
+| `language_server`（Hub/SSH） | `~/.antigravity-hub-server/bin/*/language_server`（所有已下载版本） |
+| `language_server`（桌面版） | `$ANTIGRAVITY_DESKTOP_BIN`、`$ANTIGRAVITY_BIN`、`~/.local/share/antigravity`、`/opt/antigravity`、`/usr/share/antigravity`、`which antigravity`、`~/.local/share/applications/*.desktop`、`~/.config/Antigravity/logs/main.log` 与当前运行中桌面版进程（支持任意解压/便携目录如 `Antigravity-x64/resources/bin/language_server`） |
 
-`--no-cli` / `--no-hub` 可分别关闭两类自动扫描。
-官方桌面端安装目录不会被自动扫描；`/Applications/Antigravity.app` 路径守卫保留。
+`--no-cli` / `--no-hub` / `--no-desktop` 可分别关闭对应类别的自动扫描；macOS 官方 `/Applications/Antigravity.app` 路径守卫继续保留。
 
 ---
 

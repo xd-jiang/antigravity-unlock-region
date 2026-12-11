@@ -8,7 +8,7 @@ const {
   sha256Buffer,
   scanGopclntabBySuffix,
   analyzeArm64RegionInRange,
-  selectRegionUnlockCandidate,
+  selectRegionUnlockWithStubFallback,
 } = require('./binary-utils');
 
 const MH_MAGIC_64 = 0xfeedfacf;
@@ -184,23 +184,31 @@ function analyzeRegionUnlock(filePathOrBuf) {
     return { suffix, result: analyzeArm64RegionInRange(buf, fnStart, fnEnd, fn.name) };
   });
 
-  const analyzed = selectRegionUnlockCandidate(candidateResults);
+  const analyzed = selectRegionUnlockWithStubFallback(buf, candidateResults, candidateFns, {
+    minOff: macho.textOff,
+    arch: 'arm64',
+  });
   if (!analyzed.ok) {
     return { ...analyzed, sha256 };
   }
 
   return {
     ok: true,
+    strategy: analyzed.strategy || 'branch-bypass',
+    arch: analyzed.arch || 'arm64',
     status: analyzed.status,
     fnName: analyzed.fnName,
     fnStart: analyzed.fnStart,
     fnEnd: analyzed.fnEnd,
-    cmpOffset: analyzed.cmpOffset,
+    cmpOffset: Number.isInteger(analyzed.cmpOffset) ? analyzed.cmpOffset : null,
     branchOffset: analyzed.branchOffset,
-    relOffsetInFn: analyzed.relOffsetInFn,
-    targetOffset: analyzed.targetOffset,
+    branchLength: analyzed.branchLength || 4,
+    relOffsetInFn: Number.isInteger(analyzed.relOffsetInFn) ? analyzed.relOffsetInFn : 0,
+    targetOffset: analyzed.targetOffset ?? null,
     currentWord: analyzed.currentWord,
     patchedWord: analyzed.patchedWord,
+    currentBytes: analyzed.currentBytes,
+    patchedBytes: analyzed.patchedBytes,
     allowedTiersCount: analyzed.allowedTiersCount,
     hasFreeTieConst: analyzed.hasFreeTieConst,
     uuid: macho.uuid,
@@ -209,7 +217,7 @@ function analyzeRegionUnlock(filePathOrBuf) {
 }
 
 /**
- * Apply unconditional branch patch at ineligibleTiers free-tier check in language_server.
+ * Apply unconditional branch or entry-stub patch in language_server.
  * Refuses official Antigravity.app paths.
  * @param {string} targetPath
  */
@@ -224,7 +232,35 @@ function applyRegionUnlock(targetPath) {
 
   const stat = fs.statSync(targetPath);
   const data = fs.readFileSync(targetPath);
-  data.writeUInt32LE(analysis.patchedWord >>> 0, analysis.branchOffset);
+  if (
+    Buffer.isBuffer(analysis.patchedBytes) &&
+    analysis.patchedBytes.length > 0 &&
+    Buffer.isBuffer(analysis.currentBytes) &&
+    analysis.currentBytes.length === analysis.patchedBytes.length &&
+    data.subarray(analysis.branchOffset, analysis.branchOffset + analysis.currentBytes.length).equals(analysis.currentBytes)
+  ) {
+    analysis.patchedBytes.copy(data, analysis.branchOffset);
+  } else if (
+    Number.isInteger(analysis.patchedWord) &&
+    data.readUInt32LE(analysis.branchOffset) === (analysis.currentWord >>> 0)
+  ) {
+    data.writeUInt32LE(analysis.patchedWord >>> 0, analysis.branchOffset);
+  } else {
+    return {
+      ok: false,
+      code: 'REGION_SITE_CHANGED',
+      error: '地区分支指令与分析结果不一致，停止写入以防止破坏二进制',
+    };
+  }
+
+  const verified = analyzeRegionUnlock(data);
+  if (!verified.ok || verified.status !== 'patched' || verified.branchOffset !== analysis.branchOffset) {
+    return {
+      ok: false,
+      code: 'REGION_VERIFY_FAILED',
+      error: '地区补丁内存校验失败，未写入磁盘',
+    };
+  }
 
   const tmpPath = `${targetPath}.region_tmp_${process.pid}`;
   fs.writeFileSync(tmpPath, data);
@@ -235,6 +271,7 @@ function applyRegionUnlock(targetPath) {
     ...analysis,
     status: 'patched',
     alreadyPatched: false,
+    sha256: verified.sha256,
   };
 }
 
@@ -242,8 +279,7 @@ function formatHex32(word) {
   return `0x${(word >>> 0).toString(16).padStart(8, '0')}`;
 }
 
-if (require.main === module) {
-  const args = process.argv.slice(2);
+function runCli(args = process.argv.slice(2)) {
   let mode = null;
   let target = null;
   let jsonOut = false;
@@ -259,7 +295,7 @@ if (require.main === module) {
       jsonOut = true;
     } else if (args[i] === '-h' || args[i] === '--help') {
       console.log('Usage: node scripts/region-unlock.js <--analyze|--apply> <language_server> [--json]');
-      process.exit(0);
+      return 0;
     } else if (!target) {
       target = args[i];
     }
@@ -267,7 +303,7 @@ if (require.main === module) {
 
   if (!mode || !target) {
     console.error('Usage: node scripts/region-unlock.js <--analyze|--apply> <language_server> [--json]');
-    process.exit(2);
+    return 2;
   }
 
   try {
@@ -277,32 +313,47 @@ if (require.main === module) {
     } else if (res.ok) {
       const fnShort = String(res.fnName || TARGET_FUNC_SUFFIX).split('/').pop();
       if (mode === 'analyze') {
+        const extra = res.strategy === 'eligibility-stub' ? ', strategy=eligibility-stub' : '';
         console.log(
-          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${res.relOffsetInFn.toString(16)}, allowedTiers=${res.allowedTiersCount})`
+          `  [${res.status}] ${fnShort} @ 0x${res.fnStart.toString(16)} (rel +0x${(res.relOffsetInFn ?? 0).toString(16)}, allowedTiers=${res.allowedTiersCount}${extra})`
         );
       } else if (res.alreadyPatched) {
-        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${formatHex32(res.currentWord)})`);
+        const detail = res.strategy === 'eligibility-stub'
+          ? `eligibility-stub, ${res.branchLength || 12} bytes`
+          : formatHex32(res.currentWord);
+        console.log(`  already patched: ${fnShort} @ file 0x${res.branchOffset.toString(16)} (${detail})`);
       } else {
         console.log(
           `  找到 ${fnShort} @ file offset 0x${res.fnStart.toString(16)} (len 0x${(res.fnEnd - res.fnStart).toString(16)}, allowedTiers=${res.allowedTiersCount})`
         );
-        const origOp = (((res.currentWord >>> 0) & 0xff000000) >>> 0) === 0xb4000000 ? 'cbz' : 'b.ne';
-        console.log(
-          `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(${origOp}) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
-        );
+        if (res.strategy === 'eligibility-stub') {
+          const hexBytes = Buffer.isBuffer(res.patchedBytes) ? res.patchedBytes.toString('hex') : '';
+          console.log(
+            `  patched: file 0x${res.branchOffset.toString(16)}  eligibility-stub (${res.branchLength || 12} bytes${hexBytes ? `: ${hexBytes}` : ''})`
+          );
+        } else {
+          const origOp = (((res.currentWord >>> 0) & 0xff000000) >>> 0) === 0xb4000000 ? 'cbz' : 'b.ne';
+          console.log(
+            `  patched: file 0x${res.branchOffset.toString(16)}  ${formatHex32(res.currentWord)}(${origOp}) -> ${formatHex32(res.patchedWord)}(b)  target 0x${res.targetOffset.toString(16)}`
+          );
+        }
       }
     } else {
       console.error(res.error || '地区解锁分析失败');
     }
-    process.exit(res.ok ? 0 : 1);
+    return res.ok ? 0 : 1;
   } catch (err) {
     if (jsonOut) {
       console.log(JSON.stringify({ ok: false, error: err.message }, null, 2));
     } else {
       console.error(err.message);
     }
-    process.exit(1);
+    return 1;
   }
+}
+
+if (require.main === module) {
+  process.exit(runCli(process.argv.slice(2)));
 }
 
 module.exports = {
@@ -312,4 +363,5 @@ module.exports = {
   findGoFunction,
   analyzeRegionUnlock,
   applyRegionUnlock,
+  runCli,
 };

@@ -31,8 +31,8 @@
 6. **自定义网络代理**
    - `hakimi-network.js` 在官方主入口执行前加载已保存的代理配置，设置后台环境变量和本机 Electron session；配置页保存后由用户选择重启。关闭时恢复外部原始环境，Remote SSH 窗口不修改本机配置及独立 SSH session。旧免 TUN 模块及其裁剪符号继续保持移除。
 7. **禁止多份复制地区解锁核心与无限堆叠老版本兼容**
-   - **单源维护（Single Source of Truth）**：Python 地区解锁核心仅在 `payload/dist/region-unlock-core.py` 维护；`payload/dist/meter-ssh.js` 运行时直接加载该文件（已随 `PAYLOAD_FILES` 打包进 `app.asar`），`unlock/agy-cli/agy-patch.py` 与 `linux/hakimi-linux.py` 中的 `BEGIN/END REGION_UNLOCK_CORE` 区块为独立单文件分发的自动同步产物。**禁止手改同步区块或在 `meter-ssh.js` 重新内联副本**；修改核心后须运行 `npm run sync:py`（`npm test` 的 `pretest` 会自动执行，单测强制校验零漂移）。JS 端 ARM64 / x86-64 匹配器同理须保持单遍扫描与共享辅助函数，不重复复制解析逻辑。
-   - **二进制形态滚动兼容窗口（最多保留 2 代）**：地区解锁按二进制控制流「代际形态」而非小版本号演进，仓库内**最多同时保留最近 2 代形态**（最新 1 代 + 上 1 代渠道过渡窗口）。当桌面端、`agy` CLI（含 Homebrew Cask）、Remote SSH 与 VSCode 插件全渠道切至新形态并稳定 2～4 周后，应删除更老代际的兼容分支、候选函数与对应遗留单测（例如全渠道切至 1.5.28+ `selected-tier` 门控并稳定后，淘汰更早的内联 `ValidateAndOnboardAccount` 与旧式后向 `break` 分支），防止历史兼容代码持续膨胀。
+   - **单源维护（Single Source of Truth）**：Python 地区解锁核心仅在 `payload/dist/region-unlock-core.py` 维护；`payload/dist/meter-ssh.js` 运行时直接加载该文件（已随 `PAYLOAD_FILES` 打包进 `app.asar`），`unlock/agy-cli/agy-patch.py` 与 `linux/hakimi-linux.py` 中的 `BEGIN/END REGION_UNLOCK_CORE` 区块为独立单文件分发的自动同步产物。**禁止手改同步区块或在 `meter-ssh.js` 重新内联副本**；修改核心后须运行 `npm run sync:py`（`npm test` 的 `pretest` 会自动执行，单测强制校验零漂移）。JS 端 ARM64 / x86-64 匹配器同理须保持单遍扫描与共享辅助函数（含 `selectRegionUnlockWithStubFallback`），不重复复制解析逻辑。
+   - **二进制形态滚动兼容窗口（最多保留 2 代）**：地区解锁按二进制控制流「代际形态」而非小版本号演进，仓库内**最多同时保留最近 2 代形态**（最新 1 代 + 上 1 代渠道过渡窗口）。当前在保留历史 `ineligibleTiers` 后向循环与 `1.5.28+` `selected-tier` 门控分支的同时，新增 `checkFreeTierEligibility` 入口短路回落（`eligibility-stub`，仅在循环/门控未命中且确含 `free-tier` 锚点时启用，绝不绕过 `AMBIGUOUS_MATCH` / `ALLOWED_TIERS_MODIFIED` 等 fail-closed 拦截）；待全渠道稳定过渡后，再按窗口淘汰更老代际分支。
 
 ---
 
@@ -89,8 +89,8 @@ npm run unlock:cli
   - `hakimi-icon-manager.js`：自包含 macOS 图标转换、实时预览渲染（支持圆角遮罩切换）、ASAR `icon.png` 替换、默认图标自动快照与多源还原（只读官方包 → 单槽 `clean-base` 缓存 → 本地快照）、APFS CoW 沙盒校验及复用的脱离式冷替换编排（`scripts/build-macos-icon.js` 与 `scripts/replace-asar-icon.js` 均委托于本模块）。
   - `hakimi-updater.js`：双源静默检测与沙盒试构建状态机、不兼容版本跳过与仅哈基米升级回退（缺少官方底包 URL 时去 `x-app-version` 重拉完整清单）、`dist/updater.js` 接管桥接及 macOS 菜单栏更新项同步。
   - `hakimi-upgrade-helper.js`：零外部依赖的脱离式冷替换工作进程（仅用 Node 内置模块），负责官方包守卫、零存活退出屏障、`SingletonLock` 清理、同盘 APFS 原子替换（`.prev` 失败自动回滚）、单槽位 `clean-base` 缓存晋升与干净环境 `open -n` 拉起（同时服务于双源自更新与应用内换图标，通过 `job.resultPath` 隔离结果回执）。
-  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位与单遍自适应 ARM64 地区解锁分析工具（兼容旧式后向循环与 1.5.28+ `checkFreeTierEligibility` `selected-tier` 门控）。
-  - `region-unlock-core.py`：Python 版地区解锁单一源码核心（ELF64 / `.gopclntab` PIE 解析 + 单遍自适应 x86-64 / ARM64 分析），随 `app.asar` 打包供 `meter-ssh.js` 直接加载，并由 `scripts/sync-python-patchers.js` 同步到 `agy-patch.py` 与 `hakimi-linux.py`。
+  - `binary-utils.js`：公共 Go `.gopclntab` 符号定位与自适应 ARM64 地区解锁分析工具（兼容旧式后向循环、`1.5.28+` `checkFreeTierEligibility` `selected-tier` 门控与 `eligibility-stub` 入口短路回落）。
+  - `region-unlock-core.py`：Python 版地区解锁单一源码核心（ELF64 / `.gopclntab` PIE 解析 + 自适应 x86-64 / ARM64 循环/门控分析 + `eligibility-stub` 回落与内存校验），随 `app.asar` 打包供 `meter-ssh.js` 直接加载，并由 `scripts/sync-python-patchers.js` 同步到 `agy-patch.py` 与 `hakimi-linux.py`。
   - `modular-installer.js` / `modules-config.js`：`app.asar` 注入代码生成（含 Markdown `remark-gfm` `singleTilde: false` 预加载钩子 `generateMarkdownPreloadCode`）与状态目录持久化工具（含 `cleanupStaleSingletonLock()`、`inspectDiskModules().markdownFixReady` 与语义化 `checkAppVersionSync()`）。
   - `meter-region-unlock.js`：自适应 Mach-O `__TEXT` + Go `.gopclntab`（`0xFFFFFFF1` / `0xFFFFFFF0`）符号解析器，定位 `authclient.ValidateAndOnboardAccount` 并修补 `"free-tier"` 分支。
   - `meter-cli-unlock.js`（与 `unlock/agy-cli/agy-patch.py`）：macOS ARM64 Mach-O 与 Linux ELF64（`x86-64` PIE & `arm64`）`agy` CLI 自适应地区解锁。
@@ -111,7 +111,7 @@ npm run unlock:cli
   - `account-switcher.test.js`：macOS 钥匙串冷切引擎、零 `-w` 元数据探测、`Google AI Ultra 5x`/`20x` 档位识别、跨账号身份错配防护（`keychainLiveMismatch` / Vault 防覆盖）、`agy` CLI 拦截、账号局部残留清理与引导状态还原、退出屏障、独立 helper 零依赖运行与官方包守卫测试。
   - `arm64-patches.test.js`：Mach-O / `.gopclntab` / ARM64 地区解锁与官方路径守卫测试。
   - `asar-and-pruning.test.js`：语法校验、裁剪符号与零外发请求拦截扫描、DOM 结构与顶栏不变量、Markdown `remark-gfm` 单波浪线修复、热力图惰性渲染与隐藏标签页暂停轮询校验、ASAR 打包/图标替换、官方路径守卫、`doctor` 与重启退出屏障测试。
-  - `cli-linux-elf.test.js` / `cli-region-unlock.test.js`：Linux ELF64（`x86-64` PIE & `arm64`）与 Python3 `agy-patch.py` 一致性及 CLI 地区解锁契约测试。
+  - `cli-linux-elf.test.js` / `cli-region-unlock.test.js` / `eligibility-stub.test.js`：Linux ELF64（`x86-64` PIE & `arm64`）、Mach-O ARM64、VSCode 扩展、`agy-patch.py` / `hakimi-linux.py` 一致性、`eligibility-stub` 回落及 fail-closed 拦截测试。
   - `model-quota.test.js`：模型额度分桶解析、左下角侧栏停靠/折叠记忆、Effort 速切、快捷键持久化与轮次后 10 分钟冷却刷新测试。
   - `model-visibility.test.js`：原生模型下拉框 Show/Hide 编辑态、当前模型锁定、悬停/点击捕获拦截、空分组与重复分隔线折叠、自定义模型与 Best-of-N 边界、`modelNext`/`modelPrev` 过滤、隐藏模型直达预设保留及 `uiPreferences.hiddenModels` 全局跨重启持久化测试。
   - `conversation-actions.test.js`：侧边栏会话快捷按钮（归档 / 置顶）纯 CSS 显示控制（`<html>` 属性 + 精确 `data-testid` 规则、零全局 `MutationObserver`/Fiber）、配置页独立开关与三语徽章联动、`uiPreferences` 持久化恢复及 `dispose` 清理测试。

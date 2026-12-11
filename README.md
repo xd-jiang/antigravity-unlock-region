@@ -7,8 +7,8 @@
 ## 核心特性
 
 1. **账号地区 / Free-tier 自适应解锁与版本同步检测**
-   - [`meter-region-unlock.js`](payload/dist/meter-region-unlock.js) 动态解析 `language_server` Mach-O Go `.gopclntab` 符号表与 `authclient.ValidateAndOnboardAccount` 指令特征，自动定位 `"free-tier"` 限制分支并写入无条件跳转，不依赖写死 SHA-256 或固定偏移。
-   - **`agy` CLI 地区解锁（macOS ARM64 & Linux `x86-64` / `arm64`）**：[`meter-cli-unlock.js`](payload/dist/meter-cli-unlock.js) 与独立 Python 版 [`unlock/agy-cli/agy-patch.py`](unlock/agy-cli/agy-patch.py) 支持在 macOS 和 Linux（兼容 ELF64 PIE `.rela.dyn`）上对本机 `agy` CLI 二进制执行自适应地区解锁。
+   - [`meter-region-unlock.js`](payload/dist/meter-region-unlock.js) 动态解析 `language_server` Mach-O Go `.gopclntab` 符号表，优先在 `authclient.ValidateAndOnboardAccount` / `authclient.checkFreeTierEligibility` 中自适应匹配 `"free-tier"` 限制循环或 `1.5.28+` `selected-tier` 门控分支并写入无条件跳转（不依赖写死 SHA-256 或固定偏移）。当重构版式导致循环/门控均无法安全匹配时，进一步回落到**抽离函数入口短路**策略：在 `authclient.checkFreeTierEligibility` 入口写入 `return nil`（`x86-64`：`31 c0 31 db c3`；`arm64`：`mov x0, xzr; mov x1, xzr; ret`），且仅在函数体内确含 `free-tier` 字面量锚点且未触发多命中/`allowedTiers` 异常校验时生效，否则继续 fail-closed。
+   - **`agy` CLI 地区解锁（macOS ARM64 & Linux `x86-64` / `arm64`）**：[`meter-cli-unlock.js`](payload/dist/meter-cli-unlock.js) 与独立 Python 版 [`unlock/agy-cli/agy-patch.py`](unlock/agy-cli/agy-patch.py) 支持在 macOS 和 Linux（兼容 ELF64 PIE `.rela.dyn`）上对本机 `agy` CLI 二进制执行自适应地区解锁（循环/门控分支优先，无法匹配时回落到入口短路补丁）。
    - **Google Antigravity VSCode 扩展地区解锁**：[`scripts/vscode-unlock.js`](scripts/vscode-unlock.js) 独立适配扩展实际启动的 `~/.gemini/bin/agy --hub` 后端，支持 macOS ARM64 与 Linux `x86-64` / `arm64`，提供 `npm run unlock:vscode`，不接入桌面端构建链路。
    - **语义化版本同步检测**：比对只读官方 `/Applications/Antigravity.app` 与 `/Applications/哈基米.app` 的 `CFBundleShortVersionString`，仅当官方版本**高于**哈基米版本时弹出同步提示；当哈基米通过内置升级超前于本地只读官方版时自动放行。
 
