@@ -82,15 +82,20 @@ npm run unlock:cli
 npm run doctor
 ```
 
-### 2. 在 Linux 开发机解锁 `agy` CLI 与 hub `language_server`（支持 `x86-64` / `arm64`）
+### 2. 在 Linux 一键解锁（`agy` CLI、hub、桌面版 Antigravity 与 VSCode 扩展）
 
-Linux 环境无需 macOS `codesign` 或桌面端应用，自动探测 `~/.local/bin/agy`、`~/.antigravity/antigravity/bin/agy`、`$PATH`（或通过 `--binary` / `AGY_CLI_BIN` 指定）：
+Linux 环境无需 macOS `codesign`，直接运行根目录脚本即可完成一键扫描与备份解锁（`agy` CLI、~/.antigravity-hub-server 下的 `language_server`、桌面版 Antigravity 内置 `language_server` 以及若存在的 VSCode `~/.gemini/bin/agy`）：
 
 ```bash
-# 方式一（推荐，一键自动识别 Linux 并解锁 agy CLI）：
+# 方式一（推荐，一键傻瓜安装：自动扫描并备份解锁本机全部 Linux 目标）
 bash ./build-hakimi.sh
 
-# 方式二（Node.js CLI 命令）：
+# 若桌面版解压在自定义目录且尚未启动过，可用 --from 指定路径；只读预检可加 --stage-only：
+bash ./build-hakimi.sh --from /path/to/Antigravity-x64
+bash ./build-hakimi.sh --stage-only
+
+# 方式二（仅 CLI / Node.js CLI 命令）：
+bash ./build-hakimi.sh --cli-only
 npm run unlock:cli
 # 仅检测状态或显式指定二进制路径：
 node scripts/cli-unlock.js --analyze
@@ -99,20 +104,20 @@ node scripts/cli-unlock.js --apply --binary ~/.local/bin/agy
 # 方式三（无 Node.js 环境，纯 Python 3）：
 python3 unlock/agy-cli/agy-patch.py --in-place
 
-# 方式四（纯 Python 3，同时覆盖 agy CLI 与 hub language_server，带备份/还原/定时自动重打）：
+# 方式四（纯 Python 3 精细控制：status / patch / restore / systemd 定时重打）：
 python3 linux/hakimi-linux.py status     # 只读检查
 python3 linux/hakimi-linux.py patch      # 备份并解锁全部目标
 python3 linux/hakimi-linux.py restore    # 从备份还原
 python3 linux/hakimi-linux.py install-timer   # 更新后自动重打（systemd 用户定时器）
 ```
 
-`linux/hakimi-linux.py` 的详细说明（目标发现规则、备份清单、定时器、运行中进程处理）见 [`linux/README.md`](linux/README.md)。
+> 无需重启电脑；若桌面版 Antigravity 或 `agy` 正在运行，退出并重新打开即可加载补丁。`linux/hakimi-linux.py` 的详细说明（目标发现规则、备份清单、定时器、运行中进程处理）见 [`linux/README.md`](linux/README.md)。
 
 macOS 上通过 Homebrew 安装的 `agy` 若指向 `.homebrew-command-wrappers/agy` 启动脚本，Node.js 与 Python 工具会静态解析该 cask 的标准包装格式，定位同版本目录内的真实 `antigravity` 二进制再检测/修补；自动检测与 `--binary` 均支持，包装脚本和入口软链接保持不变，官方 `.app` 路径保护同样适用。
 
-### 3. 解锁 Google Antigravity VSCode 扩展（macOS / Linux）
+### 3. 单独解锁 Google Antigravity VSCode 扩展（macOS / Linux）
 
-VSCode 扩展默认下载并启动 `~/.gemini/bin/agy --hub --app_data_dir=antigravity`，与本机其他 `agy` CLI 路径相互独立。本入口只处理该扩展后端，支持 macOS ARM64 Mach-O 与 Linux `x86-64` / `arm64` ELF64，不接入 `build-hakimi.sh`，也不会在显式路径失败时回退修改其他 `agy`。
+VSCode 扩展默认下载并启动 `~/.gemini/bin/agy --hub --app_data_dir=antigravity`，与本机其他 `agy` CLI 路径相互独立。本入口独立处理该扩展后端，支持 macOS ARM64 Mach-O 与 Linux `x86-64` / `arm64` ELF64（macOS 端不接入 `哈基米.app` 构建链路，Linux 下 `bash ./build-hakimi.sh` 检测到 `~/.gemini/bin/agy` 时会自动顺带处理，也不会在显式路径失败时回退修改其他 `agy`）。
 
 ```bash
 # 只读检查扩展后端状态
@@ -145,22 +150,22 @@ bash ./set-hakimi-icon.sh --restore --restart
 
 ### 5. 构建参数说明
 
-直接运行 `./build-hakimi.sh` 即可一步完成：**拉取/复用官方最新签名版**（断网时自动回退本机官方源）→ **覆盖安装** → **联动解锁本机 `agy` CLI** → **自动重启或首次打开 `哈基米.app`**（Linux 上则自动仅解锁 `agy` CLI）。
+直接运行 `./build-hakimi.sh` 即可一步完成：**拉取/复用官方最新签名版**（断网时自动回退本机官方源）→ **覆盖安装** → **联动解锁本机 `agy` CLI** → **自动重启或首次打开 `哈基米.app`**（Linux 上则自动一键备份并解锁 `agy` CLI、`hub` 与桌面版 `language_server` 及存在的 VSCode `~/.gemini/bin/agy`）。
 
 ```text
 ./build-hakimi.sh [选项]
-  --stage-only                    仅在 /tmp 临时目录试构建并验签，不写入 /Applications、不改用户配置目录、不打开应用
-  --local                         强制纯离线使用本机只读官方源 (优先 /Applications/Antigravity.app.orig，其次 /Applications/Antigravity.app)
-  --from <path>                   显式指定只读官方 Antigravity.app 本地源路径
+  --stage-only                    仅试运行校验（macOS 在 /tmp 试构建并验签；Linux 走 --dry-run 只读分析）
+  --local                         强制纯离线使用本机只读官方源 (macOS: 优先 /Applications/Antigravity.app.orig，其次 /Applications/Antigravity.app)
+  --from <path>                   macOS: 指定只读官方 Antigravity.app 本地源路径；Linux: 指定桌面版 Antigravity 目录或 language_server
   --fetch-latest                  强制从官方更新源拉取/复用最新 Antigravity（默认已开启；显式指定时断网不回退本机旧版）
   --app <path>                    指定输出 .app 路径 (默认: /Applications/哈基米.app；严禁指向官方 Antigravity.app)
   -i, --icon <path>               指定本地图片作为应用图标 (不传时若旧副本已有自定义图标会自动保留)
   --raw-icon                      配合 --icon 使用，不自动添加 macOS 圆角矩形留白遮罩
   --default-icon                  覆盖旧副本时强制恢复为默认官方图标
   --no-restart, --no-open         构建完成后不自动退出/重启或自动打开目标应用
-  --no-cli                        跳过本机 agy CLI 地区解锁联动
+  --no-cli                        跳过本机 agy CLI（及 Linux VSCode ~/.gemini/bin/agy）地区解锁联动
   --no-overwrite                  若输出 .app 路径已存在则报错退出而不覆盖
-  --cli-only                      仅对本机 agy CLI 执行地区解锁，跳过 macOS 桌面应用构建（支持 Linux 与 macOS）
+  --cli-only                      仅对本机 agy CLI 执行地区解锁，跳过桌面端构建/扫描（支持 Linux 与 macOS）
   --cli-bin <path>                指定 agy 二进制路径并严格校验解锁
   --client-lang <zh-CN|en>        初始化桌面端界面语言 (首次默认为 zh-CN)
   --sign-identity <id>            可选：指定 macOS 代码签名证书名称或 40 位 SHA-1 哈希（也可通过 HAKIMI_CODESIGN_IDENTITY 设置）
@@ -190,7 +195,7 @@ bash ./build-hakimi.sh --stage-only --local
 
 ## 目录结构
 
-- `build-hakimi.sh`：一键拉取/复用官方最新签名版（断网自动回退本地源，也支持 `--local` / `--from`）、自定义图标处理、自适应地区解锁、ASAR 重打包、`hakimi-build-meta.json` 写入、`ElectronAsarIntegrity` 同步、`codesign` 签名、默认覆盖与自动打开/重启及 CLI 解锁脚本
+- `build-hakimi.sh`：一键安装脚本（macOS 自动拉取/验签官方最新、自定义图标、地区解锁、ASAR 重打包、`codesign` 持久化签名、覆盖安装重启及 CLI 解锁；Linux 自动扫描并备份解锁 `agy` CLI、`hub`、桌面版 `language_server` 与存在的 VSCode `~/.gemini/bin/agy`）
 - `set-hakimi-icon.sh`：针对已构建 `哈基米.app` 原位秒级替换/还原图标的轻量脚本
 - `scripts/`：
   - `build-renderer.js`：将 `src/renderer/*` 编译拼装为 `payload/dist/meter-renderer.js`
@@ -207,7 +212,7 @@ bash ./build-hakimi.sh --stage-only --local
   - `i18n/i18n-runtime.js` & `i18n/zh-CN.json`：桌面端简体中文 DOM 翻译运行时与词库
 - `src/renderer/`：Context Meter 悬浮胶囊、Shell 代码块一键 `▶ 运行` 按钮与内嵌流式输出抽屉（`code-block-runner.js`）、文件路径右键定位与「打开方式 ▸」菜单（`file-context-menu.js`）、原生模型列表显示/隐藏管理（`model-visibility.js`）、拼车本机周期占比与预警卡片（`quota-cycle.js`）、顶栏升级提示与设置面板、左下角模型额度与 Effort 速切卡片、自定义快捷键浮层、多账号冷切换浮层、速率对比与纯 Token 热力图源码
 - `unlock/agy-cli/agy-patch.py`：独立 Python 版 `agy` CLI 自适应地区解锁工具
-- `linux/`：Linux 专用轻量补丁工具（`hakimi-linux.py` / `hakimi-linux.sh` / `README.md`），同时覆盖 `agy` CLI 与 `~/.antigravity-hub-server/bin/*/language_server`，支持 `status` / `patch` / `restore` 与 systemd 用户定时器自动重打，不触碰桌面端安装目录
+- `linux/`：Linux 专用轻量补丁工具（`hakimi-linux.py` / `hakimi-linux.sh` / `README.md`），自动覆盖 `agy` CLI、`~/.antigravity-hub-server/bin/*/language_server` 与桌面版 `language_server`，支持 `status` / `patch` / `restore` 与 systemd 用户定时器自动重打，严禁触碰 macOS 官方 `/Applications/Antigravity.app`
 - `test/`：自动化单元测试套件（持久化代码签名、Shell 代码块一键运行、双源自动升级与原子冷替换、应用内图标替换与还原、冷切账号与防错配、ARM64/ELF64 地区解锁与 Linux 独立工具、ASAR 打包与符号守卫、模型额度/显示隐藏/拼车周期占比与快捷键、Remote SSH）
 
 ---

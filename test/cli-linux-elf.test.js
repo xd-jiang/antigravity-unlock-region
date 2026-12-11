@@ -1148,3 +1148,88 @@ test('linux/hakimi-linux.py auto-discovers and patches Linux desktop language_se
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('build-hakimi.sh on Linux unlocks agy CLI, hub, desktop language_server, and VSCode backend in one shot', (t) => {
+  if (process.platform === 'darwin') {
+    t.skip('Linux one-shot build-hakimi.sh test requires non-Darwin host');
+    return;
+  }
+  const pyCheck = spawnSync('python3', ['--version'], { encoding: 'utf8' });
+  if (pyCheck.status !== 0) {
+    t.skip('python3 not available in test environment');
+    return;
+  }
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hakimi-sh-linux-'));
+  try {
+    const homeDir = path.join(tmp, 'home');
+    const stateDir = path.join(tmp, 'state');
+    const hakimiStateDir = path.join(tmp, 'hakimi-state');
+    const cliBin = path.join(homeDir, '.local', 'bin', 'agy');
+    const hubLs = path.join(homeDir, '.antigravity-hub-server', 'bin', '2.35.0-linux-x64', 'language_server');
+    const desktopRoot = path.join(tmp, 'portable', 'Antigravity-x64');
+    const desktopLs = path.join(desktopRoot, 'resources', 'bin', 'language_server');
+    const vsBin = path.join(homeDir, '.gemini', 'bin', 'agy');
+
+    const fxX64 = buildSyntheticLinuxCliX64Pie();
+    const origBuf = Buffer.from(fxX64.buf);
+    for (const p of [cliBin, hubLs, desktopLs, vsBin]) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, origBuf, { mode: 0o755 });
+    }
+
+    const env = {
+      ...process.env,
+      HOME: homeDir,
+      XDG_CONFIG_HOME: path.join(homeDir, '.config'),
+      HAKIMI_STATE_DIR: hakimiStateDir,
+      HAKIMI_LINUX_STATE_DIR: stateDir,
+      HAKIMI_LINUX_NO_PROC: '1',
+      AGY_CLI_BIN: '',
+    };
+
+    // 1. --stage-only must analyze without mutating any binary
+    const dryRun = spawnSync(
+      'bash',
+      [path.join(ROOT, 'build-hakimi.sh'), '--stage-only', '--from', desktopRoot],
+      { encoding: 'utf8', env }
+    );
+    assert.equal(dryRun.status, 0, `stage-only failed: ${dryRun.stderr}\n${dryRun.stdout}`);
+    for (const p of [cliBin, hubLs, desktopLs, vsBin]) {
+      assert.deepEqual(fs.readFileSync(p), origBuf, `${p} must stay untouched during --stage-only`);
+    }
+
+    // 2. --no-cli patches hub + desktop language_server while leaving agy CLI & VSCode untouched
+    const noCli = spawnSync(
+      'bash',
+      [path.join(ROOT, 'build-hakimi.sh'), '--no-cli', '--from', desktopRoot],
+      { encoding: 'utf8', env }
+    );
+    assert.equal(noCli.status, 0, `--no-cli failed: ${noCli.stderr}\n${noCli.stdout}`);
+    assert.equal(cli.analyzeAgyCli(hubLs, { homeDir, stateDir: hakimiStateDir }).status, 'patched');
+    assert.equal(cli.analyzeAgyCli(desktopLs, { homeDir, stateDir: hakimiStateDir }).status, 'patched');
+    assert.deepEqual(fs.readFileSync(cliBin), origBuf);
+    assert.deepEqual(fs.readFileSync(vsBin), origBuf);
+
+    // 3. Default one-shot run unlocks remaining CLI + VSCode backend idempotently
+    const oneShot = spawnSync(
+      'bash',
+      [path.join(ROOT, 'build-hakimi.sh'), '--from', desktopRoot],
+      { encoding: 'utf8', env }
+    );
+    assert.equal(oneShot.status, 0, `one-shot failed: ${oneShot.stderr}\n${oneShot.stdout}`);
+    for (const p of [cliBin, hubLs, desktopLs, vsBin]) {
+      assert.equal(cli.analyzeAgyCli(p, { homeDir, stateDir: hakimiStateDir }).status, 'patched', `${p} should be patched`);
+    }
+
+    // 4. Re-running with nothing new is cleanly idempotent
+    const secondRun = spawnSync(
+      'bash',
+      [path.join(ROOT, 'build-hakimi.sh'), '--from', desktopRoot],
+      { encoding: 'utf8', env }
+    );
+    assert.equal(secondRun.status, 0, secondRun.stderr + secondRun.stdout);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

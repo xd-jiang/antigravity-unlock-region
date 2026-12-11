@@ -1213,10 +1213,17 @@ def cmd_status(args):
 
 def cmd_patch(args):
     targets = discover_targets(args)
+    quiet = args.quiet or args.json
+    if not targets:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "未发现可处理的目标", "results": []}, ensure_ascii=False, indent=2))
+        elif not quiet:
+            print("未发现 agy CLI、hub 或桌面端 language_server 目标；可用 --binary/--glob 指定路径。", file=sys.stderr)
+        return 3
+
     manifest = load_manifest()
     results = []
     failed = 0
-    quiet = args.quiet or args.json
     changed_paths = set()
 
     for entry in targets:

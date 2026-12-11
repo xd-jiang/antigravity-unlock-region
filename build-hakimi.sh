@@ -1,5 +1,8 @@
 #!/bin/bash
-# 哈基米.app 独立构建脚本（专注 macOS Apple Silicon ARM64；Linux 下自动直跑 agy CLI 解锁）
+# 哈基米一键安装与地区解锁脚本
+#
+# - macOS (Apple Silicon ARM64): 从官方源拉取/复用最新 Antigravity，构建并安装 /Applications/哈基米.app + 解锁 agy CLI
+# - Linux (x86-64 / arm64): 一键扫描并解锁本机 agy CLI、hub language_server、桌面版 Antigravity 及 VSCode 扩展后端
 #
 # 功能说明：
 #   1. 默认直接从官方更新源拉取/复用单槽位缓存最新 Antigravity（校验 SHA-512 与 Google 签名）构建 /Applications/哈基米.app，
@@ -46,26 +49,25 @@ usage() {
 用法: ./build-hakimi.sh [选项]
 
 默认行为（直接运行 ./build-hakimi.sh 即可）：
-  - 默认从官方更新源拉取/复用最新 Antigravity（校验 SHA-512 与 Google 签名），无需本机先装原版
-    （断网且本机存在 /Applications/Antigravity.app 时自动回退本机源）
-  - 默认允许覆盖已存在的 /Applications/哈基米.app（严禁覆盖官方 Antigravity.app）
-  - 默认联动检测并解锁本机 agy CLI（未安装或权限不足时柔和提示，不阻断主构建；Linux 下自动直跑 CLI 解锁）
-  - 默认在构建完成后自动重启运行中的 哈基米.app，或首次自动打开 哈基米.app
+  - macOS：从官方更新源拉取/复用最新 Antigravity（校验 SHA-512 与 Google 签名）构建并覆盖安装
+    /Applications/哈基米.app，联动解锁 agy CLI 并自动打开/重启（断网且存在本地官方版时自动回退）
+  - Linux：自动扫描并备份解锁 agy CLI、~/.antigravity-hub-server 下的 language_server、
+    桌面版 Antigravity 内置 language_server（可配合 --from 指定解压目录）及 ~/.gemini/bin/agy（若存在）
 
 选项:
-  --stage-only                    仅在 /tmp 临时目录试构建并验签，不写入 /Applications、不改用户配置目录、不打开应用
-  --local                         强制纯离线使用本机只读官方源 (优先 /Applications/Antigravity.app.orig，其次 /Applications/Antigravity.app)
-  --from <path>                   显式指定只读官方 Antigravity.app 本地源路径
-  --fetch-latest                  强制从官方更新源拉取/复用最新 Antigravity（默认行为；显式指定时断网不回退本机旧版）
-  --app <path>                    指定输出 .app 路径 (默认: /Applications/哈基米.app；严禁指向官方 Antigravity.app)
+  --stage-only                    仅试运行校验，不改动目标目录（macOS 在 /tmp 试构建并验签；Linux 走 --dry-run 只读分析）
+  --local                         强制纯离线使用本机只读官方源 (macOS: 优先 /Applications/Antigravity.app.orig，其次 /Applications/Antigravity.app)
+  --from <path>                   macOS: 指定只读官方 Antigravity.app 源路径；Linux: 额外指定桌面端 Antigravity 目录或 language_server
+  --fetch-latest                  强制从官方更新源拉取/复用最新 Antigravity（macOS 默认行为；显式指定时断网不回退本机旧版）
+  --app <path>                    指定 macOS 输出 .app 路径 (默认: /Applications/哈基米.app；严禁指向官方 Antigravity.app)
   -i, --icon <path>               可选：指定本地图片 (PNG/JPG/WebP/HEIC/ICNS 等) 作为应用图标 (不传时若旧副本已有自定义图标会自动保留)
   --raw-icon                      可选：配合 --icon 使用，不自动添加 macOS 圆角矩形留白遮罩
   --default-icon                  可选：覆盖旧副本时强制恢复为默认官方图标
   --no-restart, --no-open         构建完成后不自动退出/重启或自动打开目标应用
-  --no-cli                        跳过本机 agy CLI 地区解锁联动
+  --no-cli                        跳过本机 agy CLI（及 Linux VSCode ~/.gemini/bin/agy）解锁联动
   --no-overwrite                  若输出 .app 路径已存在则报错退出而不覆盖
-  --cli-only                      仅对本机 agy CLI 执行地区解锁，跳过 macOS 桌面应用构建（支持 Linux x86-64/arm64 与 macOS arm64）
-  --cli-bin <path>                指定 agy 二进制路径并严格校验解锁
+  --cli-only                      仅对本机 agy CLI 执行地区解锁，跳过桌面端构建/扫描（支持 Linux x86-64/arm64 与 macOS arm64）
+  --cli-bin <path>                指定 agy CLI 二进制路径并严格校验解锁
   --client-lang <zh-CN|en>        桌面端界面语言 (首次写入配置默认为 zh-CN)
   --sign-identity <id>            可选：指定 macOS 代码签名证书名称或 40 位 SHA-1 哈希（也可通过 HAKIMI_CODESIGN_IDENTITY 设置）
   --adhoc                         可选：强制使用临时 ad-hoc 签名 (--sign -)，跳过本机持久化代码签名证书自动配置
@@ -201,6 +203,16 @@ if [[ -n "$CLIENT_LANG" ]]; then
   esac
 fi
 
+if [[ -n "$ICON_PATH" && $FORCE_DEFAULT_ICON -eq 1 ]]; then
+  echo "--icon 与 --default-icon 不能同时指定" >&2
+  exit 2
+fi
+
+if [[ -n "$SIGN_IDENTITY_OPT" && $FORCE_ADHOC -eq 1 ]]; then
+  echo "--sign-identity 与 --adhoc 不能同时指定" >&2
+  exit 2
+fi
+
 run_cli_unlock() {
   if command -v node >/dev/null 2>&1; then
     local cli_args=(--apply)
@@ -220,6 +232,99 @@ run_cli_unlock() {
   fi
 }
 
+run_linux_install() {
+  local py_cmd=""
+  if command -v python3 >/dev/null 2>&1; then
+    py_cmd="python3"
+  elif command -v python >/dev/null 2>&1; then
+    py_cmd="python"
+  fi
+
+  if [[ -n "$CLI_BIN" && ! -e "$CLI_BIN" ]]; then
+    echo "找不到指定的 --cli-bin 文件: $CLI_BIN" >&2
+    return 1
+  fi
+  if [[ -n "$SRC" && ! -e "$SRC" ]]; then
+    echo "找不到指定的 --from 路径: $SRC" >&2
+    return 1
+  fi
+
+  local did_any=0
+  local failed=0
+
+  if [[ -n "$py_cmd" ]]; then
+    local hl_args=(patch)
+    [[ $STAGE_ONLY -eq 1 ]] && hl_args+=(--dry-run)
+    [[ $PATCH_CLI -eq 0 ]] && hl_args+=(--no-cli)
+    local env_args=()
+    [[ -n "$CLI_BIN" ]] && env_args+=("AGY_CLI_BIN=$CLI_BIN")
+    [[ -n "$SRC" ]] && env_args+=("ANTIGRAVITY_DESKTOP_BIN=$SRC")
+
+    local hl_rc=0
+    if [[ ${#env_args[@]} -gt 0 ]]; then
+      env "${env_args[@]}" "$py_cmd" "$SCRIPT_DIR/linux/hakimi-linux.py" "${hl_args[@]}" || hl_rc=$?
+    else
+      "$py_cmd" "$SCRIPT_DIR/linux/hakimi-linux.py" "${hl_args[@]}" || hl_rc=$?
+    fi
+    if [[ $hl_rc -eq 0 ]]; then
+      did_any=1
+    elif [[ $hl_rc -ne 3 ]]; then
+      failed=1
+    fi
+  elif [[ $PATCH_CLI -eq 1 ]]; then
+    echo "⚠️  缺少 python3，回退为仅解锁 agy CLI（安装 python3 后可同时解锁 hub 与桌面版 language_server）" >&2
+    if [[ $STAGE_ONLY -eq 1 ]] && command -v node >/dev/null 2>&1; then
+      local cli_args=(--analyze)
+      [[ -n "$CLI_BIN" ]] && cli_args+=(--binary "$CLI_BIN" --strict)
+      if node "$SCRIPT_DIR/scripts/cli-unlock.js" "${cli_args[@]}"; then did_any=1; else failed=1; fi
+    else
+      if run_cli_unlock; then did_any=1; else failed=1; fi
+    fi
+  else
+    echo "当前系统为 ${HOST_OS}：缺少 python3 且指定了 --no-cli，无可执行目标。" >&2
+    return 1
+  fi
+
+  local vs_bin="${HOME:-}/.gemini/bin/agy"
+  if [[ $PATCH_CLI -eq 1 && -n "${HOME:-}" && -e "$vs_bin" ]]; then
+    echo "==> [VSCode] 检测并处理 Antigravity 扩展后端 ($vs_bin)"
+    if command -v node >/dev/null 2>&1; then
+      local vs_action="--apply"
+      [[ $STAGE_ONLY -eq 1 ]] && vs_action="--analyze"
+      if node "$SCRIPT_DIR/scripts/vscode-unlock.js" "$vs_action" --binary "$vs_bin"; then
+        did_any=1
+      else
+        failed=1
+      fi
+    elif [[ -n "$py_cmd" ]]; then
+      local vs_args=(patch --binary "$vs_bin")
+      [[ $STAGE_ONLY -eq 1 ]] && vs_args+=(--dry-run)
+      if "$py_cmd" "$SCRIPT_DIR/linux/hakimi-linux.py" "${vs_args[@]}"; then
+        did_any=1
+      else
+        failed=1
+      fi
+    fi
+  fi
+
+  if [[ $failed -ne 0 ]]; then
+    echo "⚠️  部分目标解锁未完成；若安装路径位于系统只读目录，请尝试: sudo -E bash ./build-hakimi.sh" >&2
+    return 1
+  fi
+  if [[ $did_any -eq 0 ]]; then
+    echo "未在本机发现可处理的 agy CLI、hub、桌面版 Antigravity 或 VSCode 扩展后端。" >&2
+    echo "提示: 若桌面版 Antigravity 解压在自定义目录且尚未启动过，可指定:" >&2
+    echo "  bash ./build-hakimi.sh --from /path/to/Antigravity-x64" >&2
+    return 1
+  fi
+  if [[ $STAGE_ONLY -eq 1 ]]; then
+    echo "==> Linux 预检完成 (--stage-only，未写入任何文件)"
+  else
+    echo "==> Linux 一键解锁完成！（无需重启电脑；若桌面版 Antigravity / agy 正在运行，退出后重新打开即可生效）"
+  fi
+  return 0
+}
+
 HOST_OS="$(uname -s)"
 if [[ $CLI_ONLY -eq 1 ]]; then
   echo "==> [CLI] 对本机 agy CLI 执行地区解锁"
@@ -228,17 +333,9 @@ if [[ $CLI_ONLY -eq 1 ]]; then
 fi
 
 if [[ "$HOST_OS" != "Darwin" ]]; then
-  if [[ $PATCH_CLI -eq 1 ]]; then
-    echo "==> 检测到当前系统为 ${HOST_OS}（非 macOS）：跳过桌面端 哈基米.app 构建，直接修补本机 agy CLI"
-    run_cli_unlock
-    exit $?
-  fi
-  echo "当前系统为 ${HOST_OS}：桌面端 哈基米.app 构建仅支持 macOS。" >&2
-  echo "如需在 Linux 开发机解锁 agy CLI，请直接运行:" >&2
-  echo "  bash ./build-hakimi.sh" >&2
-  echo "  或 npm run unlock:cli" >&2
-  echo "  或（无 Node 环境）python3 unlock/agy-cli/agy-patch.py --in-place" >&2
-  exit 1
+  echo "==> 检测到当前系统为 ${HOST_OS}：执行 Linux 一键地区解锁（agy CLI + hub + 桌面端 Antigravity）"
+  run_linux_install
+  exit $?
 fi
 
 # 依赖检查
@@ -256,16 +353,6 @@ assertNotOfficialAntigravityApp(process.argv[2], "写入目标应用");
 if [[ $STAGE_ONLY -eq 0 && ( -e "$APP" || -L "$APP" ) && $FORCE -eq 0 ]]; then
   echo "输出路径已存在: $APP （已指定 --no-overwrite；如需覆盖请去掉 --no-overwrite，或用 --app 指定新路径）" >&2
   exit 1
-fi
-
-if [[ -n "$ICON_PATH" && $FORCE_DEFAULT_ICON -eq 1 ]]; then
-  echo "--icon 与 --default-icon 不能同时指定" >&2
-  exit 2
-fi
-
-if [[ -n "$SIGN_IDENTITY_OPT" && $FORCE_ADHOC -eq 1 ]]; then
-  echo "--sign-identity 与 --adhoc 不能同时指定" >&2
-  exit 2
 fi
 
 if [[ -n "$ICON_PATH" ]]; then
@@ -400,7 +487,7 @@ LS_SIGN_ID="$(codesign -dv "$SRC_LS" 2>&1 | sed -n 's/^Identifier=//p' | head -n
 </dict></plist>
 PLIST
 
-echo "==> [1/3] 写入地区 / Free-tier 解锁补丁 (authclient.ValidateAndOnboardAccount)"
+echo "==> [1/3] 写入地区 / Free-tier 解锁补丁 (checkFreeTierEligibility / ValidateAndOnboardAccount)"
 node "$SCRIPT_DIR/scripts/region-unlock.js" --apply "$STAGE_LS"
 
 echo "==> [2/3] 重新打包 app.asar (Context Meter + 客户端汉化)"

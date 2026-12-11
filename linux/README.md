@@ -27,12 +27,15 @@ Linux 版 Antigravity 地区解锁工具，作用于三类 ELF64 二进制：
 ## 快速使用
 
 ```bash
+# 最简傻瓜一键安装（在仓库根目录执行，同时覆盖 agy CLI、hub、桌面版及 VSCode 后端）
+bash ./build-hakimi.sh
+
 # 只读检查（默认命令）
 python3 linux/hakimi-linux.py
 # 或
 bash linux/hakimi-linux.sh status
 
-# 备份并解锁所有目标
+# 备份并解锁所有目标（CLI + hub + 桌面版）
 python3 linux/hakimi-linux.py patch
 
 # 只看会改哪些字节，不写入
