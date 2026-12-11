@@ -94,3 +94,6 @@ python3 linux/agy-proxy.py config --clear      # 删除保存的代理配置
      ```bash
      python3 linux/agy-proxy.py install-desktop --desktop-shortcut --app /你的路径/Antigravity-x64/antigravity
      ```
+5. **代理已开，但 `agy` 仍提示地区/地址不支持（`User location is not supported` / `Detected location: CN`）？**
+   - 原因通常是**当前代理节点 IP 被 Google 判为 CN/香港（俗称“送中”）**，或规则模式下 Google 对应的代理组选到了送中节点。
+   - 解决：把代理节点（包括规则模式下的代理组）切到**新加坡 / 美国 / 干净的日本节点**，并优先使用 `http://` 代理地址（`detect --save` 现已默认优先推荐 `http://`，兼容 Go gRPC 与远程 DNS）。

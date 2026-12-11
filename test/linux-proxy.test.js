@@ -408,6 +408,24 @@ test('connectivity test works end-to-end across HTTP, HTTPS (TLS-in-TLS), SOCKS5
     assert.equal(jDetect.recommended.source, 'env');
     assert.ok(jDetect.candidates.some((c) => c.protocol === 'socks5' && c.source === 'port' && c.verified));
     assert.equal(fs.statSync(cfgFile).mode & 0o777, 0o600);
+
+    // 7. Same source with both HTTP and SOCKS5 prefers HTTP (for Go gRPC / remote DNS compatibility)
+    const rPreferHttp = await runProxyCliAsync(
+      [
+        'detect',
+        '--ports', `${socksProxy.port},${httpProxy.port}`,
+        '--verify-url', verifyUrl,
+        '--ca-file', creds.certPath,
+        '--json',
+      ],
+      {
+        HAKIMI_PROXY_CONFIG: cfgFile,
+        HTTP_PROXY: `http://127.0.0.1:${httpProxy.port}`,
+        ALL_PROXY: `socks5://127.0.0.1:${socksProxy.port}`,
+      }
+    );
+    assert.equal(rPreferHttp.status, 0, rPreferHttp.stderr);
+    assert.equal(JSON.parse(rPreferHttp.stdout).recommended.protocol, 'http');
   } finally {
     await Promise.all([
       closeServer(target.server),

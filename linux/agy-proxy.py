@@ -72,6 +72,9 @@ PROXY_ENV_ALL_KEYS = (
     "no_proxy",
 )
 SOURCE_RANK = {"system": 0, "env": 1, "port": 2}
+# 同一来源/混合端口同时支持 HTTP 与 SOCKS5 时优先推荐 http://：
+# Go grpc-go 与 websocket httpProxyDialer 仅原生支持 HTTP CONNECT，且由代理解析远程 DNS。
+PROTOCOL_RANK = {"http": 0, "https": 1, "socks5h": 2, "socks5": 3}
 WIN_INET_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 UNSAFE_URL_RE = re.compile(r"[\x00-\x1f\x7f\s'\"`\\;$|&<>]")
@@ -1005,6 +1008,7 @@ def _compare_candidate_key(item):
     return (
         0 if item.get("verified") else 1,
         SOURCE_RANK.get(item.get("source"), 9),
+        PROTOCOL_RANK.get(item.get("protocol"), 9),
         item.get("latency_ms", 999999),
         item.get("url", ""),
     )
