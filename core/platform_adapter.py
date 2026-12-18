@@ -1058,6 +1058,8 @@ def restore_from_backup(real_path, manifest, force=False):
     * 当前文件必须仍等于 ``patched_sha256``,否则拒绝(防止把官方新版降级),
       ``force=True`` 可强制还原;
     * 还原的是官方原始签名字节,无需额外重签。
+
+    成功时返回 ``{"status": ..., "backup": ..., "original_sha256": ...}``。
     """
     key = norm_path(real_path)
     entry = (manifest.get("entries") or {}).get(key)
@@ -1080,7 +1082,11 @@ def restore_from_backup(real_path, manifest, force=False):
         raise AdapterError("备份校验失败")
 
     atomic_write(real_path, original)
-    return original
+    return {
+        "status": "unpatched",
+        "backup": backup,
+        "original_sha256": entry.get("original_sha256"),
+    }
 
 
 # --------------------------------------------------------------------------
