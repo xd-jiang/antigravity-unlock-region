@@ -1,5 +1,5 @@
 #!/bin/bash
-# hakimi-linux 便捷包装：等价于 python3 linux/hakimi-linux.py "$@"
+# hakimi-linux 兼容包装：无参数时等价于根目录主入口的傻瓜式 up。
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# agy-proxy 便捷包装：等价于 python3 linux/agy-proxy.py "$@"
+# agy-proxy 兼容包装：转发至主入口 proxy 子命令。
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
