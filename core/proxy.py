@@ -23,6 +23,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import socket
 import ssl
 import struct
@@ -66,6 +68,11 @@ SCRUB_GUI_ENV_EXACT = frozenset((
 SCRUB_GUI_ENV_PREFIXES = ("ANTIGRAVITY_SIDECAR_", "AGY_PROXY_", "AGY_RELAUNCH_", "AGY_ONBOARDING_")
 
 MANAGED_SPEC_ENV = "HAKIMI_PROXY_SPEC"
+DESKTOP_ENTRY_NAME = "antigravity-proxy.desktop"
+DESKTOP_SHORTCUT_NAME = "Antigravity (Proxy).desktop"
+DESKTOP_MANAGED_MARKER = "X-Agy-Proxy-Managed=true"
+WRAPPER_MARKER = "# agy-proxy-wrapper"
+DEBUG_FLAG = "--remote-debugging-port=0"
 
 
 class ProxyError(Exception):
@@ -1306,6 +1313,7 @@ def default_config():
         "bypass": DEFAULT_PROXY_BYPASS,
         "force_http1": True,
         "auto_detect": True,
+        "debug_port": False,
         "verify_url": DEFAULT_VERIFY_URL,
     }
 
@@ -1338,6 +1346,8 @@ def load_config():
         cfg["force_http1"] = raw["force_http1"]
     if isinstance(raw.get("auto_detect"), bool):
         cfg["auto_detect"] = raw["auto_detect"]
+    if isinstance(raw.get("debug_port"), bool):
+        cfg["debug_port"] = raw["debug_port"]
     if isinstance(raw.get("verify_url"), str) and raw["verify_url"].startswith("https://"):
         cfg["verify_url"] = raw["verify_url"].strip()
     return cfg
@@ -1422,14 +1432,226 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
 
 
 # --------------------------------------------------------------------------
-# 桌面端发现与直启
+# agy CLI / 桌面端发现、进程控制与 Linux 兼容安装辅助
 # --------------------------------------------------------------------------
 
 
+def is_our_wrapper(path):
+    """判断路径是否为本工具安装的 agy 代理 wrapper 脚本。"""
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+        return WRAPPER_MARKER.encode("utf-8") in head
+    except OSError:
+        return False
+
+
+def is_executable_file(path):
+    """判断路径是否为可执行文件（Windows 上仅检查非目录文件）。"""
+    if not path or not os.path.isfile(path):
+        return False
+    if os.name == "nt":
+        return True
+    return os.access(path, os.X_OK)
+
+
+def discover_agy_binary(explicit=None):
+    """发现真实 agy CLI 二进制（自动跳过自身 wrapper 并定位 agy.real，防递归死循环）。"""
+    if explicit:
+        abs_p = os.path.abspath(os.path.expanduser(explicit))
+        if not is_executable_file(abs_p):
+            raise FileNotFoundError(f"找不到可执行的 agy 二进制：{abs_p}")
+        if is_our_wrapper(abs_p):
+            raise ValueError(f"不能指向 agy-proxy 自身 wrapper（防递归死循环）：{abs_p}")
+        return abs_p
+
+    home = os.path.expanduser("~")
+    candidates = []
+    env_bin = os.environ.get("AGY_CLI_BIN")
+    if env_bin:
+        candidates.append(env_bin)
+
+    if os.name == "nt":
+        profile = os.environ.get("USERPROFILE", home)
+        local = os.environ.get("LOCALAPPDATA", "")
+        candidates.extend([
+            os.path.join(profile, ".local", "bin", "agy.real.exe"),
+            os.path.join(profile, ".local", "bin", "agy.exe"),
+            os.path.join(profile, ".antigravity", "bin", "agy.exe"),
+        ])
+        if local:
+            candidates.append(os.path.join(local, "Programs", "antigravity", "bin", "agy.exe"))
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            if d:
+                candidates.append(os.path.join(d, "agy.exe"))
+    else:
+        local_agy = os.path.join(home, ".local", "bin", "agy")
+        local_real = os.path.join(home, ".local", "bin", "agy.real")
+        if is_our_wrapper(local_agy) and is_executable_file(local_real):
+            candidates.append(local_real)
+        candidates.extend([
+            local_agy,
+            local_real,
+            os.path.join(home, ".antigravity", "antigravity", "bin", "agy"),
+            os.path.join(home, ".antigravity", "bin", "agy"),
+            os.path.join(home, "bin", "agy"),
+        ])
+        for d in os.environ.get("PATH", "").split(os.pathsep):
+            if d:
+                candidates.append(os.path.join(d, "agy"))
+        if sys.platform == "darwin":
+            candidates.append("/opt/homebrew/bin/agy")
+        candidates.extend(["/usr/local/bin/agy", "/usr/bin/agy"])
+
+    seen = set()
+    for raw in candidates:
+        if not raw:
+            continue
+        p = os.path.abspath(os.path.expanduser(raw))
+        real = os.path.normcase(os.path.realpath(p))
+        if real in seen:
+            continue
+        seen.add(real)
+        if not is_executable_file(p):
+            continue
+        if is_our_wrapper(p):
+            sibling_real = os.path.join(os.path.dirname(p), "agy.real")
+            if is_executable_file(sibling_real) and not is_our_wrapper(sibling_real):
+                return sibling_real
+            continue
+        return p
+    return ""
+
+
+def _parse_desktop_exec_and_icon(desktop_file):
+    try:
+        with open(desktop_file, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return "", ""
+    if DESKTOP_MANAGED_MARKER in text:
+        return "", ""
+    exec_bin = ""
+    icon = ""
+    for line in text.splitlines():
+        s = line.strip()
+        if not exec_bin and s.startswith("Exec="):
+            cmd = s[5:].strip()
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError:
+                tokens = cmd.split()
+            for tok in tokens:
+                if tok in ("env", "/usr/bin/env") or ("=" in tok and not tok.startswith("/")):
+                    continue
+                exec_bin = tok
+                break
+        elif not icon and s.startswith("Icon="):
+            icon = s[5:].strip()
+    return exec_bin, icon
+
+
+def _desktop_candidates_from_xdg(home):
+    dirs = [
+        os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share"), "applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    bins = []
+    icons = []
+    for d in dirs:
+        if not os.path.isdir(d):
+            continue
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".desktop") or "antigravity" not in name.lower():
+                continue
+            if name == DESKTOP_ENTRY_NAME:
+                continue
+            exec_bin, icon = _parse_desktop_exec_and_icon(os.path.join(d, name))
+            if exec_bin:
+                bins.append(exec_bin)
+            if icon:
+                icons.append(icon)
+    return bins, icons
+
+
+def _desktop_candidates_from_logs(home):
+    out = []
+    for log_path in (
+        os.path.join(home, ".config", "Antigravity", "logs", "main.log"),
+        os.path.join(home, ".config", "antigravity", "logs", "main.log"),
+    ):
+        if not os.path.isfile(log_path):
+            continue
+        try:
+            with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()[-400:]
+        except OSError:
+            continue
+        for line in reversed(lines):
+            idx = line.find("Spawning:")
+            if idx < 0:
+                continue
+            parts = line[idx + len("Spawning:"):].strip().split()
+            if not parts:
+                continue
+            ls_bin = parts[0]
+            if "/resources/bin/" in ls_bin:
+                root = ls_bin.split("/resources/bin/", 1)[0]
+                out.append(os.path.join(root, "antigravity"))
+    return out
+
+
+def _desktop_candidates_from_proc():
+    if os.environ.get("AGY_PROXY_NO_PROC") == "1" or not os.path.isdir("/proc") or not hasattr(os, "getuid"):
+        return []
+    out = []
+    my_uid = os.getuid()
+    try:
+        pids = os.listdir("/proc")
+    except OSError:
+        return out
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        pdir = f"/proc/{pid}"
+        try:
+            if os.stat(pdir).st_uid != my_uid:
+                continue
+            with open(f"{pdir}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat_tail = fh.read().rsplit(")", 1)[-1].lstrip()
+            if stat_tail.startswith("Z"):
+                continue
+            exe = os.readlink(f"{pdir}/exe")
+        except OSError:
+            continue
+        if exe.endswith(" (deleted)"):
+            exe = exe[:-10]
+        if os.path.basename(exe).lower() == "antigravity" and is_executable_file(exe):
+            out.append(exe)
+    return out
+
+
 def discover_desktop_binary(explicit=None):
-    """发现桌面端主可执行文件。"""
+    """发现桌面端主可执行文件（支持文件或安装根目录）。"""
     if explicit:
         path = os.path.abspath(os.path.expanduser(explicit))
+        if os.path.isdir(path):
+            names = ("Antigravity.exe", "antigravity.exe") if os.name == "nt" else ("antigravity", "Antigravity")
+            for name in names:
+                cand = os.path.join(path, name)
+                if os.path.isfile(cand):
+                    return cand
+            mac_bin = os.path.join(path, "Contents", "MacOS", "Antigravity")
+            if os.path.isfile(mac_bin):
+                return mac_bin
+            return None
         if os.path.isfile(path):
             return path
         return None
@@ -1438,6 +1660,9 @@ def discover_desktop_binary(explicit=None):
 
     candidates = []
     if os.name == "nt":
+        env_bin = os.environ.get("ANTIGRAVITY_DESKTOP_BIN") or os.environ.get("ANTIGRAVITY_BIN")
+        if env_bin:
+            candidates.append(env_bin)
         local = os.environ.get("LOCALAPPDATA", "")
         program_files = os.environ.get("PROGRAMFILES", r"C:\Program Files")
         if local:
@@ -1447,37 +1672,233 @@ def discover_desktop_binary(explicit=None):
     elif sys.platform == "darwin":
         # 直接定位 .app 内的主可执行文件,不用 open -a —— open 由 launchd 拉起,
         # 不继承调用者的 HTTP_PROXY 与 GODEBUG。
+        env_bin = os.environ.get("ANTIGRAVITY_DESKTOP_BIN") or os.environ.get("ANTIGRAVITY_BIN")
+        if env_bin:
+            candidates.append(env_bin)
         home = os.path.expanduser("~")
         for root in (os.path.join(home, "Applications", "Antigravity.app"), "/Applications/Antigravity.app"):
             candidates.append(os.path.join(root, "Contents", "MacOS", "Antigravity"))
     else:
         home = os.path.expanduser("~")
         candidates.extend([
+            os.environ.get("ANTIGRAVITY_DESKTOP_BIN"),
+            os.environ.get("ANTIGRAVITY_BIN"),
+            os.environ.get("APPIMAGE"),
+            platform_adapter._which("antigravity"),
+            "/usr/share/antigravity/antigravity",
+            "/opt/Antigravity/antigravity",
+            "/opt/antigravity/antigravity",
+            "/usr/bin/antigravity",
             os.path.join(home, ".local", "share", "antigravity", "antigravity"),
             os.path.join(home, ".local", "opt", "antigravity", "antigravity"),
-            "/opt/antigravity/antigravity",
-            "/usr/share/antigravity/antigravity",
+            os.path.join(home, "Applications", "Antigravity", "antigravity"),
         ])
-        which = platform_adapter._which("antigravity")
-        if which:
-            candidates.append(which)
+        xdg_bins, _ = _desktop_candidates_from_xdg(home)
+        candidates.extend(xdg_bins)
+        candidates.extend(_desktop_candidates_from_logs(home))
+        candidates.extend(_desktop_candidates_from_proc())
 
-    for path in candidates:
-        if os.path.isfile(path):
-            return path
+    seen = set()
+    for raw in candidates:
+        if not raw:
+            continue
+        p = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isdir(p):
+            p = os.path.join(p, "Antigravity.exe" if os.name == "nt" else "antigravity")
+        real = os.path.normcase(os.path.realpath(p))
+        if real in seen:
+            continue
+        seen.add(real)
+        if os.path.isfile(p) and not is_our_wrapper(p):
+            return p
     return None
 
 
-def desktop_launch_args(spec, extra_args=None):
+def discover_desktop_icon(desktop_bin=""):
+    """查找 Linux 桌面端图标。"""
+    home = os.path.expanduser("~")
+    _, xdg_icons = _desktop_candidates_from_xdg(home)
+    for icon in xdg_icons:
+        if icon:
+            return icon
+    if desktop_bin:
+        root = os.path.dirname(os.path.realpath(desktop_bin))
+        for rel in ("resources/app/icon.png", "resources/icon.png", "icon.png", "antigravity.png"):
+            cand = os.path.join(root, rel)
+            if os.path.isfile(cand):
+                return cand
+    return "antigravity"
+
+
+def find_running_desktop_pids(target_bin):
+    """查找正在运行的桌面端进程，返回 (main_pids, all_pids)。"""
+    if os.environ.get("AGY_PROXY_NO_PROC") == "1":
+        return [], []
+    if sys.platform == "linux" and os.path.isdir("/proc") and hasattr(os, "getuid"):
+        target_real = os.path.realpath(target_bin)
+        my_uid = os.getuid()
+        my_pid = os.getpid()
+        main_pids, all_pids = [], []
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return [], []
+        for name in entries:
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid == my_pid:
+                continue
+            pdir = f"/proc/{name}"
+            try:
+                if os.stat(pdir).st_uid != my_uid:
+                    continue
+                with open(f"{pdir}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                    stat_tail = fh.read().rsplit(")", 1)[-1].lstrip()
+                if stat_tail.startswith("Z"):
+                    continue
+                exe = os.readlink(f"{pdir}/exe")
+                if exe.endswith(" (deleted)"):
+                    exe = exe[:-10]
+                if os.path.realpath(exe) != target_real:
+                    continue
+                with open(f"{pdir}/cmdline", "rb") as fh:
+                    argv = [a.decode("utf-8", "replace") for a in fh.read().split(b"\x00") if a]
+            except OSError:
+                continue
+            all_pids.append(pid)
+            if not any(a.startswith("--type=") or a.startswith("--import=") for a in argv):
+                main_pids.append(pid)
+        return main_pids, all_pids
+
+    from core import platform_adapter
+    norm = os.path.normcase(os.path.realpath(target_bin))
+    pids = platform_adapter.running_pids_for_paths({norm}).get(norm, [])
+    return pids, pids
+
+
+def stop_running_desktop(target_bin):
+    """优雅终止运行中的桌面端进程并返回停止的进程数量。"""
+    main_pids, all_pids = find_running_desktop_pids(target_bin)
+    if not all_pids:
+        return 0
+    if sys.platform != "linux" or not hasattr(os, "kill"):
+        from core import platform_adapter
+        platform_adapter.stop_processes(main_pids or all_pids)
+        return len(all_pids)
+
+    targets = main_pids or all_pids
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 7.5
+    while time.monotonic() < deadline:
+        _, rem = find_running_desktop_pids(target_bin)
+        if not rem:
+            time.sleep(0.4)
+            return len(all_pids)
+        time.sleep(0.25)
+    _, rem = find_running_desktop_pids(target_bin)
+    for pid in rem:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    time.sleep(0.4)
+    return len(all_pids)
+
+
+def xdg_applications_dir():
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "applications")
+
+
+def xdg_desktop_dir():
+    home = os.path.expanduser("~")
+    cfg_base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    user_dirs = os.path.join(cfg_base, "user-dirs.dirs")
+    if os.path.isfile(user_dirs):
+        try:
+            with open(user_dirs, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    m = re.match(r'^XDG_DESKTOP_DIR\s*=\s*"([^"]+)"', line.strip())
+                    if m:
+                        path = m.group(1).replace("$HOME", home)
+                        return os.path.abspath(os.path.expanduser(path))
+        except OSError:
+            pass
+    return os.path.join(home, "Desktop")
+
+
+def build_desktop_entry_content(*, script_path, icon="antigravity", debug_port=False, desktop_bin=""):
+    """生成受托管标记保护的 Linux .desktop 直启文件内容。"""
+    py_cmd = "/usr/bin/env python3"
+    cmd_parts = [py_cmd, shlex.quote(os.path.abspath(script_path)), "proxy", "desktop"]
+    if debug_port:
+        cmd_parts.append("--debug-port")
+    if desktop_bin:
+        cmd_parts.extend(["--app", shlex.quote(os.path.abspath(desktop_bin))])
+    cmd_parts.extend(["--", "%U"])
+    return "\n".join([
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Antigravity (Proxy)",
+        "Name[zh_CN]=Antigravity（独立代理直启）",
+        "GenericName=Antigravity Direct Proxy Launcher",
+        "Comment=Launch Antigravity with non-TUN HTTP/HTTPS/SOCKS5 proxy and optional HTTP/1.1",
+        "Comment[zh_CN]=免 TUN 独立代理直启 Antigravity（支持 HTTP/HTTPS/SOCKS5 与强制 HTTP/1.1）",
+        f"Exec={' '.join(cmd_parts)}",
+        f"Icon={icon or 'antigravity'}",
+        "Terminal=false",
+        "Categories=Development;IDE;",
+        "StartupWMClass=Antigravity",
+        DESKTOP_MANAGED_MARKER,
+        "",
+    ])
+
+
+def is_managed_desktop_file(path):
+    """确认 .desktop 文件带有本工具托管标记，防止误删用户自有快捷方式。"""
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return DESKTOP_MANAGED_MARKER in fh.read()
+    except OSError:
+        return False
+
+
+def build_agy_wrapper_script(script_path, real_bin):
+    """生成 agy CLI 无感代理包装器脚本（指向根 hakimi-linux.py proxy agy）。"""
+    return "\n".join([
+        "#!/bin/sh",
+        WRAPPER_MARKER,
+        f"PROXY_SCRIPT={shlex.quote(os.path.abspath(script_path))}",
+        f"REAL_AGY={shlex.quote(os.path.abspath(real_bin))}",
+        'if [ ! -f "$PROXY_SCRIPT" ]; then',
+        '  exec "$REAL_AGY" "$@"',
+        "fi",
+        'exec /usr/bin/env python3 "$PROXY_SCRIPT" proxy agy --binary "$REAL_AGY" -- "$@"',
+        "",
+    ])
+
+
+def desktop_launch_args(spec, extra_args=None, debug_port=False):
     """构造桌面端启动参数。"""
-    args = list(chromium_proxy_args(spec))
-    args.extend(extra_args or [])
+    extra = list(extra_args or [])
+    args = []
+    if debug_port and not any(a.startswith("--remote-debugging-port") for a in extra):
+        args.append(DEBUG_FLAG)
+    args.extend(chromium_proxy_args(spec))
+    args.extend(extra)
     return args
 
 
-def launch_desktop(desktop_bin, spec, extra_args=None, dry_run=False):
+def launch_desktop(desktop_bin, spec, extra_args=None, dry_run=False, debug_port=False):
     """脱离式直启桌面端(注入代理环境 + Chromium 参数)。"""
-    launch_args = desktop_launch_args(spec, extra_args)
+    launch_args = desktop_launch_args(spec, extra_args, debug_port=debug_port)
     target_env = build_target_env(os.environ, spec, for_desktop=True)
 
     plan = {
@@ -1535,19 +1956,53 @@ def detect_shell():
     return "sh"
 
 
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def render_env_exports(spec, shell, unset=False):
-    """渲染 shell 环境导出语句。"""
+    """渲染四类 shell (sh / fish / powershell / cmd) 环境导出或清除语句。"""
+    cleaned_godebug = merge_godebug_http1(os.environ.get("GODEBUG", ""), False)
     if unset:
         keys = list(PROXY_ENV_ALL_KEYS) + [MANAGED_SPEC_ENV]
         if shell == "fish":
             lines = [f"set -e {k};" for k in keys]
-        else:
-            lines = ["unset " + " ".join(keys)]
+            if cleaned_godebug:
+                lines.append(f"set -gx GODEBUG {shlex.quote(cleaned_godebug)};")
+            else:
+                lines.append("set -e GODEBUG;")
+            return "\n".join(lines)
+        if shell == "powershell":
+            lines = [f"Remove-Item Env:{k} -ErrorAction SilentlyContinue" for k in keys]
+            if cleaned_godebug:
+                lines.append(f"$env:GODEBUG = {_ps_quote(cleaned_godebug)}")
+            else:
+                lines.append("Remove-Item Env:GODEBUG -ErrorAction SilentlyContinue")
+            return "\n".join(lines)
+        if shell == "cmd":
+            lines = [f'set "{k}="' for k in keys]
+            if cleaned_godebug:
+                lines.append(f'set "GODEBUG={cleaned_godebug}"')
+            else:
+                lines.append('set "GODEBUG="')
+            return "\n".join(lines)
+        lines = ["unset " + " ".join(keys)]
+        if cleaned_godebug:
+            lines.append(f"export GODEBUG={shlex.quote(cleaned_godebug)}")
+        elif os.environ.get("GODEBUG") == "http2client=0":
+            lines.append("unset GODEBUG")
         return "\n".join(lines)
 
     updates = build_proxy_env_updates(spec, os.environ.get("GODEBUG", ""))
     if shell == "fish":
         return "\n".join(f"set -gx {k} {shlex.quote(v)};" for k, v in updates.items())
+    if shell == "powershell":
+        # Windows 环境变量大小写不敏感，去重写入大写规范键
+        deduped = _dedupe_env_keys(updates)
+        return "\n".join(f"$env:{k} = {_ps_quote(v)}" for k, v in deduped.items())
+    if shell == "cmd":
+        deduped = _dedupe_env_keys(updates)
+        return "\n".join(f'set "{k}={v}"' for k, v in deduped.items())
     return "\n".join(f"export {k}={shlex.quote(v)}" for k, v in updates.items())
 
 

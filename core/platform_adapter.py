@@ -29,8 +29,18 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-# 目标二进制的文件名特征
-LANGUAGE_SERVER_NAMES = ("language_server", "language_server.exe")
+# 目标二进制的文件名特征（兼容无后缀与带平台/架构后缀的 language_server）
+LANGUAGE_SERVER_NAMES = (
+    "language_server",
+    "language_server_linux",
+    "language_server_linux_x64",
+    "language_server_linux_arm64",
+    "language_server_macos_arm",
+    "language_server_macos_x64",
+    "language_server.exe",
+    "language_server_windows_x64.exe",
+    "language_server_windows_arm64.exe",
+)
 HUB_DIR_NAME = ".antigravity-hub-server"
 
 # 官方 Antigravity 应用包:外层结构不可触碰,备份归档永久只读
@@ -245,11 +255,16 @@ def dedupe_paths(paths):
 
 
 def _is_executable_file(path):
-    """判断是否为可执行文件(存在且非目录)。"""
+    """判断是否为受支持的二进制可执行文件(ELF64 / Mach-O / PE,排除 shell wrapper 等文本脚本)。"""
     try:
-        return os.path.isfile(path) and os.path.getsize(path) >= 64
+        if not os.path.isfile(path) or os.path.getsize(path) < 64:
+            return False
+        with open(path, "rb") as fh:
+            head = fh.read(6)
     except OSError:
         return False
+    from core import patcher
+    return patcher.is_supported_executable_header(head)
 
 
 def _which(name):
@@ -302,12 +317,7 @@ def agy_cli_candidates():
 
 def hub_candidates():
     """Hub / Remote SSH 的 language_server 候选路径。"""
-    if os.name == "nt":
-        root = os.path.join(home_dir(), HUB_DIR_NAME, "bin")
-        suffix = ".exe"
-    else:
-        root = os.path.join(home_dir(), HUB_DIR_NAME, "bin")
-        suffix = ""
+    root = os.path.join(home_dir(), HUB_DIR_NAME, "bin")
     if not os.path.isdir(root):
         return []
     out = []
@@ -317,7 +327,7 @@ def hub_candidates():
         return []
     for entry in entries:
         for name in LANGUAGE_SERVER_NAMES:
-            candidate = os.path.join(root, entry, name if name.endswith(suffix) else name + suffix)
+            candidate = os.path.join(root, entry, name)
             if os.path.isfile(candidate):
                 out.append(candidate)
     return out
@@ -601,18 +611,27 @@ def discover_targets(binary=None, glob=None, no_cli=False, no_hub=False, no_desk
             paths.extend(desktop_candidates())
 
     targets = []
+    seen_real = set()
     for path in dedupe_paths(paths):
+        real_path = os.path.realpath(path)
+        hb_target = resolve_homebrew_agy_wrapper(real_path)
+        if hb_target:
+            real_path = hb_target
+        real_key = _normcase(real_path)
+        if real_key in seen_real:
+            continue
+        seen_real.add(real_key)
         entry = {
             "kind": classify_target(path),
             "path": path,
-            "real_path": os.path.realpath(path),
-            "exists": os.path.exists(path),
+            "real_path": real_path,
+            "exists": os.path.exists(real_path),
         }
-        if is_backup_path(path):
+        if is_backup_path(path) or is_backup_path(real_path):
             entry["error"] = "拒绝操作备份归档文件"
             targets.append(entry)
             continue
-        if is_official_app_path(path):
+        if is_official_app_path(path) or is_official_app_path(real_path):
             entry["error"] = "拒绝修改官方 Antigravity.app 外层结构"
             targets.append(entry)
             continue
@@ -623,7 +642,7 @@ def discover_targets(binary=None, glob=None, no_cli=False, no_hub=False, no_desk
             continue
         if not _is_executable_file(entry["real_path"]):
             if explicit:
-                entry["error"] = "不是有效的可执行文件"
+                entry["error"] = "不是受支持的可执行文件(ELF64 / Mach-O / PE)"
                 targets.append(entry)
             continue
         targets.append(entry)

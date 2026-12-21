@@ -75,6 +75,19 @@ def is_check_free_tier_fn(fn_name):
 # --------------------------------------------------------------------------
 
 
+def is_supported_executable_header(head):
+    """快速魔数判定：支持 64 位小端 ELF64、Mach-O 64、Fat Mach-O 与 PE(MZ)。"""
+    if len(head) < 6:
+        return False
+    if head[:4] == b"\x7fELF" and head[4] == 2 and head[5] == 1:
+        return True
+    if head[:4] in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+        return True
+    if head[:2] == b"MZ":
+        return True
+    return False
+
+
 def parse_containers(data):
     """解析二进制镜像,返回受支持切片的列表。
 

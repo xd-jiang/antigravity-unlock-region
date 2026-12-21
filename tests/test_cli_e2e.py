@@ -215,6 +215,93 @@ class CompatLayerTests(unittest.TestCase):
         # agy-proxy.py proxy status returns proxy status
         self.assertIn("ok", data)
 
+    def test_linux_agy_proxy_agy_binary_and_passthrough_args(self):
+        """回归测试：已安装的 ~/.local/bin/agy wrapper 会调用 agy-proxy.py agy --binary REAL -- ARGS。"""
+        fake_agy = os.path.join(self._tmpdir, "agy.real")
+        with open(fake_agy, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho ok\n")
+        os.chmod(fake_agy, 0o755)
+
+        rc, out, err = self._run_compat(
+            "agy-proxy.py",
+            [
+                "agy",
+                "--binary", fake_agy,
+                "--proxy", "http://127.0.0.1:7897",
+                "--dry-run", "--json",
+                "--", "--dangerously-skip-permissions", "--version",
+            ],
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["command"], fake_agy)
+        self.assertEqual(data["args"], ["--dangerously-skip-permissions", "--version"])
+        self.assertEqual(data["proxy"]["display_url"], "http://127.0.0.1:7897")
+
+    def test_linux_agy_proxy_desktop_passthrough_and_config_flags(self):
+        """回归测试：.desktop 快捷方式传 desktop -- %U，以及 config 布尔开关与 --clear。"""
+        fake_desk = os.path.join(self._tmpdir, "antigravity")
+        with open(fake_desk, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\necho desk\n")
+        os.chmod(fake_desk, 0o755)
+
+        rc, out, err = self._run_compat(
+            "agy-proxy.py",
+            ["desktop", "--app", fake_desk, "--proxy", "http://127.0.0.1:7897", "--dry-run", "--json", "--", "file:///tmp/a"],
+        )
+        self.assertEqual(rc, 0, err)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertIn("file:///tmp/a", data["args"])
+
+        cfg_file = os.path.join(self._tmpdir, "proxy.json")
+        env = {**os.environ, **self._env, "HAKIMI_PROXY_CONFIG": cfg_file}
+        r1 = subprocess.run(
+            [PYTHON, str(ROOT / "linux" / "agy-proxy.py"), "config",
+             "--proxy", "http://127.0.0.1:7897", "--force-http1", "--no-auto-detect", "--json"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        d1 = json.loads(r1.stdout)
+        self.assertTrue(d1["config"]["force_http1"])
+        self.assertFalse(d1["config"]["auto_detect"])
+
+        r2 = subprocess.run(
+            [PYTHON, str(ROOT / "linux" / "agy-proxy.py"), "config", "--clear", "--json"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertFalse(os.path.exists(cfg_file))
+
+    def test_linux_install_and_uninstall_wrapper_roundtrip(self):
+        """回归测试：install-wrapper 与 uninstall-wrapper 在 Linux 真实生效且不为空操作。"""
+        if sys.platform != "linux":
+            self.skipTest("Linux only")
+        bin_dir = os.path.join(self._tmpdir, "bin")
+        os.makedirs(bin_dir, exist_ok=True)
+        agy = os.path.join(bin_dir, "agy")
+        with open(agy, "wb") as fh:
+            fh.write(b"\x7fELF\x02\x01" + b"\x00" * 122)
+        os.chmod(agy, 0o755)
+
+        rc, out, err = self._run_compat("agy-proxy.py", ["install-wrapper", "--bin-dir", bin_dir, "--json"])
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(os.path.exists(os.path.join(bin_dir, "agy.real")))
+        with open(agy, "r", encoding="utf-8") as fh:
+            self.assertIn("# agy-proxy-wrapper", fh.read())
+
+        rc2, out2, err2 = self._run_compat("agy-proxy.py", ["uninstall-wrapper", "--bin-dir", bin_dir, "--json"])
+        self.assertEqual(rc2, 0, err2)
+        self.assertFalse(os.path.exists(os.path.join(bin_dir, "agy.real")))
+
+    def test_patch_quiet_flag_accepted_for_systemd_timer(self):
+        """回归测试：systemd timer 会调用 patch --quiet，必须正常解析。"""
+        rc, out, err = self._run_compat("hakimi-linux.py", ["patch", "--quiet", "--no-cli", "--no-hub", "--no-desktop"])
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
+
     def test_linux_hakimi_doctor_json(self):
         rc, out, err = self._run_compat("hakimi-linux.py", ["doctor", "--json", "--no-cli", "--no-hub", "--no-desktop"])
         data = json.loads(out)

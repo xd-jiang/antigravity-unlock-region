@@ -31,7 +31,10 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
+import shutil
 import sys
+import tempfile
 
 # Windows 控制台 UTF-8 初始化（必须在任何 print 之前执行）
 if sys.platform == "win32":
@@ -213,7 +216,8 @@ def _run_patch_targets(args, quiet=True):
                 print(f"[dry-run] {path}")
             continue
 
-        # 检查占用进程
+        # 检查占用进程：Windows 内核锁定正在运行的 exe，必须停止才能覆盖；
+        # Linux/macOS 可直接通过新 inode 原子替换（除非显式传 --stop-running）。
         pids_map = platform_adapter.running_pids_for_paths({os.path.normcase(real)})
         pids = pids_map.get(os.path.normcase(real), [])
         if pids:
@@ -221,13 +225,15 @@ def _run_patch_targets(args, quiet=True):
                 platform_adapter.stop_processes(pids)
                 import time as _time
                 _time.sleep(0.5)
-            else:
+            elif os.name == "nt":
                 failed += 1
                 msg = f"文件正在被 PID {','.join(str(p) for p in pids)} 占用；加 --stop-running 自动停止"
                 results.append({"path": path, "ok": False, "status": "file_locked", "error": msg})
                 if not quiet:
                     print(f"[failed]  {path}  {msg}", file=sys.stderr)
                 continue
+            elif not quiet:
+                print(f"[info]    {path} 正被 PID {','.join(str(p) for p in pids)} 运行，补丁生效需重启对应进程")
 
         try:
             backup = platform_adapter.make_backup(real, original_sha)
@@ -271,12 +277,13 @@ def _run_patch_targets(args, quiet=True):
 
 
 def cmd_patch(args: argparse.Namespace) -> int:
-    results, failed, exit_code = _run_patch_targets(args, quiet=args.json)
+    quiet = bool(args.json or getattr(args, "quiet", False))
+    results, failed, exit_code = _run_patch_targets(args, quiet=quiet)
     if not results and exit_code == 3:
         if args.json:
             print(json.dumps({"ok": False, "error": "未发现可处理的目标", "results": []},
                               ensure_ascii=False, indent=2))
-        else:
+        elif not quiet:
             print("未发现 agy CLI、hub 或桌面端 language_server 目标；可用 --binary 指定路径。",
                   file=sys.stderr)
         return 3
@@ -294,7 +301,7 @@ def cmd_patch(args: argparse.Namespace) -> int:
 def cmd_restore(args: argparse.Namespace) -> int:
     manifest = platform_adapter.load_manifest()
     entries = manifest.get("entries", {})
-    quiet = args.json
+    quiet = bool(args.json or getattr(args, "quiet", False))
 
     selected = []
     missing = set()
@@ -434,12 +441,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     proxy_source = "none"
     direct_ok = False
     if proxy_enabled:
-        raw_url = getattr(args, "proxy", None)
         try:
-            spec, proxy_source = proxy_mod.resolve_effective_proxy(
-                proxy=raw_url,
-                force_http1=True,
-            )
+            spec, proxy_source = _resolve_proxy_from_args(args, default_force_http1=True)
         except (ValueError, proxy_mod.ProxyError) as exc:
             if not quiet:
                 print(f"[warn] 代理配置错误: {exc}", file=sys.stderr)
@@ -550,13 +553,26 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     return 2
 
 
+def _resolve_proxy_from_args(args: argparse.Namespace, default_force_http1=None):
+    """把 CLI 代理覆盖参数完整透传给 core.proxy.resolve_effective_proxy。"""
+    force_h1 = getattr(args, "force_http1", None)
+    if force_h1 is None and default_force_http1 is not None:
+        force_h1 = default_force_http1
+    return proxy_mod.resolve_effective_proxy(
+        proxy=getattr(args, "proxy", None),
+        bypass=getattr(args, "bypass", None),
+        force_http1=force_h1,
+        no_proxy=bool(getattr(args, "no_proxy", False)),
+        auto=bool(getattr(args, "auto", False)),
+        verify_url=getattr(args, "verify_url", None),
+        ca_file=getattr(args, "ca_file", None),
+    )
+
+
 def _proxy_status(args: argparse.Namespace) -> int:
     cfg = proxy_mod.load_config()
     try:
-        spec, source = proxy_mod.resolve_effective_proxy(
-            proxy=getattr(args, "proxy", None),
-            no_proxy=getattr(args, "no_proxy", False),
-        )
+        spec, source = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
         if args.json:
             print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
@@ -572,7 +588,7 @@ def _proxy_status(args: argparse.Namespace) -> int:
         "bypass": spec.get("bypass", ""),
         "force_http1": spec.get("force_http1", True),
         "config_path": proxy_mod.config_path(),
-        "saved_url": cfg.get("url", ""),
+        "saved_url": proxy_mod.mask_proxy_url(cfg.get("url", "")) if cfg.get("url") else "",
         "auto_detect": cfg.get("auto_detect", True),
     }
     if args.json:
@@ -589,9 +605,25 @@ def _proxy_status(args: argparse.Namespace) -> int:
 def _proxy_detect(args: argparse.Namespace) -> int:
     verify_url = getattr(args, "verify_url", None) or proxy_mod.DEFAULT_VERIFY_URL
     ca_file = getattr(args, "ca_file", None)
-    timeout_ms = int(getattr(args, "timeout_ms", 4500) or 4500)
+    timeout_ms = int(getattr(args, "timeout_ms", None) or getattr(args, "timeout", None) or 4500)
+    tunnel_only = bool(getattr(args, "tunnel_only", False))
+    ports = proxy_mod.COMMON_PROXY_PORTS
+    raw_ports = getattr(args, "ports", None)
+    if raw_ports:
+        parsed_ports = []
+        for tok in str(raw_ports).split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                parsed_ports.append(int(tok))
+        if parsed_ports:
+            ports = tuple(parsed_ports)
+
     result = proxy_mod.detect_local_proxies(
-        verify_url=verify_url, ca_file=ca_file, timeout_ms=timeout_ms,
+        verify_url=verify_url,
+        ports=ports,
+        ca_file=ca_file,
+        timeout_ms=timeout_ms,
+        tunnel_only=tunnel_only,
     )
     if getattr(args, "save", False) and result.get("recommended"):
         cfg = proxy_mod.load_config()
@@ -617,7 +649,18 @@ def _proxy_detect(args: argparse.Namespace) -> int:
 
 
 def _proxy_test(args: argparse.Namespace) -> int:
+    verify_url = getattr(args, "verify_url", None) or proxy_mod.DEFAULT_VERIFY_URL
+    ca_file = getattr(args, "ca_file", None)
+    timeout_ms = int(getattr(args, "timeout", None) or 4500)
+    tunnel_only = bool(getattr(args, "tunnel_only", False))
+
     raw_url = getattr(args, "proxy", None)
+    if not raw_url and getattr(args, "auto", False):
+        det = proxy_mod.detect_local_proxies(
+            verify_url=verify_url, ca_file=ca_file, timeout_ms=timeout_ms, tunnel_only=tunnel_only,
+        )
+        rec = det.get("recommended")
+        raw_url = rec["url"] if rec else ""
     if not raw_url:
         cfg = proxy_mod.load_config()
         raw_url = cfg.get("url", "")
@@ -625,9 +668,10 @@ def _proxy_test(args: argparse.Namespace) -> int:
         print("请指定代理地址：proxy test <URL>", file=sys.stderr)
         return 2
 
-    verify_url = getattr(args, "verify_url", None) or proxy_mod.DEFAULT_VERIFY_URL
-    ca_file = getattr(args, "ca_file", None)
-    result = proxy_mod.probe_proxy(raw_url, verify_url=verify_url, ca_file=ca_file)
+    result = proxy_mod.probe_proxy(
+        raw_url, verify_url=verify_url, timeout_ms=timeout_ms,
+        tunnel_only=tunnel_only, ca_file=ca_file,
+    )
     if args.json:
         print(json.dumps(_json_safe(result), ensure_ascii=False, indent=2))
     else:
@@ -643,20 +687,56 @@ def _proxy_test(args: argparse.Namespace) -> int:
 
 
 def _proxy_config(args: argparse.Namespace) -> int:
+    if getattr(args, "clear", False):
+        path = proxy_mod.config_path()
+        if os.path.exists(path):
+            os.unlink(path)
+        cfg = proxy_mod.default_config()
+        if args.json:
+            print(json.dumps({"ok": True, "cleared": True, "config_path": path, "config": cfg},
+                              ensure_ascii=False, indent=2))
+        else:
+            print(f"[cleared] {path}")
+        return 0
+
     cfg = proxy_mod.load_config()
     changed = False
 
     raw_url = getattr(args, "proxy", None)
     if raw_url is not None:
-        norm = proxy_mod.normalize_proxy_url(raw_url)
-        if not norm:
-            print(f"无效的代理地址: {raw_url}", file=sys.stderr)
+        if raw_url.strip() == "":
+            cfg["url"] = ""
+            changed = True
+        else:
+            norm = proxy_mod.normalize_proxy_url(raw_url)
+            if not norm:
+                print(f"无效的代理地址: {raw_url}", file=sys.stderr)
+                return 2
+            cfg["url"] = norm
+            cfg["enabled"] = True
+            changed = True
+
+    if getattr(args, "bypass", None) is not None:
+        norm_bp = proxy_mod.normalize_proxy_bypass(args.bypass)
+        if not norm_bp:
+            print(f"无效的 bypass 规则: {args.bypass}", file=sys.stderr)
             return 2
-        cfg["url"] = norm
-        cfg["enabled"] = True
+        cfg["bypass"] = norm_bp
         changed = True
 
-    if getattr(args, "no_proxy", False):
+    if getattr(args, "verify_url", None) is not None:
+        vurl = str(args.verify_url).strip()
+        if not vurl.startswith("https://"):
+            print(f"验证地址必须是 https:// URL: {vurl}", file=sys.stderr)
+            return 2
+        cfg["verify_url"] = vurl
+        changed = True
+
+    enabled_flag = getattr(args, "enabled", None)
+    if enabled_flag is not None:
+        cfg["enabled"] = bool(enabled_flag)
+        changed = True
+    elif getattr(args, "no_proxy", False):
         cfg["enabled"] = False
         changed = True
 
@@ -669,19 +749,25 @@ def _proxy_config(args: argparse.Namespace) -> int:
         cfg["force_http1"] = bool(force_h1)
         changed = True
 
+    debug_port = getattr(args, "debug_port", None)
+    if debug_port is not None:
+        cfg["debug_port"] = bool(debug_port)
+        changed = True
+
+    safe_cfg = {**cfg, "url": proxy_mod.mask_proxy_url(cfg["url"]) if cfg.get("url") else ""}
     if changed:
         path = proxy_mod.save_config(cfg)
         if args.json:
-            print(json.dumps({"ok": True, "config_path": path, "config": cfg},
+            print(json.dumps({"ok": True, "config_path": path, "config": safe_cfg},
                               ensure_ascii=False, indent=2))
         else:
             print(f"[saved]   {path}")
     else:
         if args.json:
-            print(json.dumps({"ok": True, "config": cfg, "config_path": proxy_mod.config_path()},
+            print(json.dumps({"ok": True, "config": safe_cfg, "config_path": proxy_mod.config_path()},
                               ensure_ascii=False, indent=2))
         else:
-            print(f"当前配置: {cfg}")
+            print(f"当前配置: {safe_cfg}")
     return 0
 
 
@@ -691,12 +777,8 @@ def _proxy_env(args: argparse.Namespace) -> int:
         output = proxy_mod.render_env_exports(None, shell, unset=True)
         print(output)
         return 0
-    cfg = proxy_mod.load_config()
     try:
-        spec, _ = proxy_mod.resolve_effective_proxy(
-            proxy=getattr(args, "proxy", None),
-            no_proxy=getattr(args, "no_proxy", False),
-        )
+        spec, _ = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -709,21 +791,17 @@ def _proxy_env(args: argparse.Namespace) -> int:
 
 
 def _proxy_agy(args: argparse.Namespace) -> int:
-    cfg = proxy_mod.load_config()
-    agy_bin = proxy_mod.discover_desktop_binary.__func__ if False else None
-    # 直接从 platform_adapter 找 agy CLI
-    targets = platform_adapter.discover_targets(no_hub=True, no_desktop=True)
-    agy_entry = next((t for t in targets if t["kind"] == "agy" and t.get("exists")), None)
-    if not agy_entry:
-        print("未找到 agy CLI 二进制。", file=sys.stderr)
+    try:
+        agy_bin = proxy_mod.discover_agy_binary(getattr(args, "binary", None))
+    except (FileNotFoundError, ValueError) as exc:
+        print(str(exc), file=sys.stderr)
         return 1
-    agy_bin = agy_entry["real_path"]
+    if not agy_bin:
+        print("未找到 agy CLI 二进制（可通过 --binary 或 AGY_CLI_BIN 指定）。", file=sys.stderr)
+        return 1
 
     try:
-        spec, _ = proxy_mod.resolve_effective_proxy(
-            proxy=getattr(args, "proxy", None),
-            no_proxy=getattr(args, "no_proxy", False),
-        )
+        spec, source = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -731,6 +809,35 @@ def _proxy_agy(args: argparse.Namespace) -> int:
     extra = list(getattr(args, "extra_args", None) or [])
     if extra and extra[0] == "--":
         extra = extra[1:]
+
+    if getattr(args, "dry_run", False):
+        proxy_updates = proxy_mod.build_proxy_env_updates(spec, os.environ.get("GODEBUG", ""))
+        plan = {
+            "ok": True,
+            "dry_run": True,
+            "command": agy_bin,
+            "args": extra,
+            "source": source,
+            "proxy": {
+                "enabled": spec["enabled"],
+                "display_url": spec["display_url"],
+                "bypass": spec["bypass"],
+                "force_http1": spec["force_http1"],
+            },
+            "proxy_env": proxy_mod.sanitize_proxy_env_for_display(
+                proxy_updates, spec["url"], spec["display_url"],
+            ),
+        }
+        _emit(
+            plan,
+            bool(getattr(args, "json", False)),
+            lambda d: print(
+                f"命令: {d['command']} {' '.join(shlex.quote(a) for a in d['args'])}\n"
+                f"代理: {d['proxy']['display_url'] or '直连'} (来源: {d['source']}, HTTP/1.1: {d['proxy']['force_http1']})"
+            ),
+        )
+        return 0
+
     return proxy_mod.run_with_proxy(agy_bin, spec, extra)
 
 
@@ -741,18 +848,39 @@ def _proxy_desktop(args: argparse.Namespace) -> int:
         print("未找到 Antigravity 桌面端二进制。", file=sys.stderr)
         return 1
     try:
-        spec, _ = proxy_mod.resolve_effective_proxy(
-            proxy=getattr(args, "proxy", None),
-            no_proxy=getattr(args, "no_proxy", False),
-        )
+        spec, source = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     extra = list(getattr(args, "extra_args", None) or [])
+    if extra and extra[0] == "--":
+        extra = extra[1:]
+    debug_arg = getattr(args, "debug_port", None)
+    use_debug_port = cfg.get("debug_port", False) if debug_arg is None else bool(debug_arg)
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    stopped_count = 0
+    if not dry_run:
+        if getattr(args, "restart", False):
+            stopped_count = proxy_mod.stop_running_desktop(desktop_bin)
+        else:
+            _, running = proxy_mod.find_running_desktop_pids(desktop_bin)
+            if running and not args.json:
+                print(
+                    f"提示：检测到 Antigravity 桌面端已在运行（PID: {', '.join(map(str, running[:4]))}），"
+                    "单实例模式下新代理环境变量不会覆盖旧进程；如需立即切换代理请加 --restart。",
+                    file=sys.stderr,
+                )
+
     result = proxy_mod.launch_desktop(
-        desktop_bin, spec, extra, dry_run=getattr(args, "dry_run", False)
+        desktop_bin, spec, extra, dry_run=dry_run, debug_port=use_debug_port,
     )
+    result["source"] = source
+    result["restart"] = bool(getattr(args, "restart", False))
+    if not dry_run:
+        result["stopped_previous"] = stopped_count
+
     if args.json:
         print(json.dumps(_json_safe(result), ensure_ascii=False, indent=2))
     else:
@@ -770,8 +898,49 @@ def _linux_install_desktop(args):
     if sys.platform != "linux":
         print("install-desktop 仅适用于 Linux；macOS/Windows 请直接运行 hakimi-linux.py。")
         return 0
-    # 委托 platform_adapter 的 Linux 桌面快捷方式安装
-    print("[install-desktop] 请在 Linux 环境下运行此命令。")
+    cfg = proxy_mod.load_config()
+    script_path = os.path.abspath(__file__)
+    desktop_bin = proxy_mod.discover_desktop_binary(getattr(args, "app", None)) or ""
+    if getattr(args, "app", None) and not desktop_bin:
+        print(f"找不到可执行的 Antigravity 桌面程序：{args.app}", file=sys.stderr)
+        return 1
+
+    icon = getattr(args, "icon", None) or proxy_mod.discover_desktop_icon(desktop_bin)
+    debug_arg = getattr(args, "debug_port", None)
+    use_debug_port = cfg.get("debug_port", False) if debug_arg is None else bool(debug_arg)
+    content = proxy_mod.build_desktop_entry_content(
+        script_path=script_path,
+        icon=icon,
+        debug_port=use_debug_port,
+        desktop_bin=getattr(args, "app", None) or "",
+    )
+
+    apps_dir = proxy_mod.xdg_applications_dir()
+    os.makedirs(apps_dir, exist_ok=True)
+    app_entry = os.path.join(apps_dir, proxy_mod.DESKTOP_ENTRY_NAME)
+    with open(app_entry, "w", encoding="utf-8") as fh:
+        fh.write(content)
+    os.chmod(app_entry, 0o644)
+
+    created = [app_entry]
+    if getattr(args, "desktop_shortcut", False):
+        desk_dir = proxy_mod.xdg_desktop_dir()
+        os.makedirs(desk_dir, exist_ok=True)
+        shortcut = os.path.join(desk_dir, proxy_mod.DESKTOP_SHORTCUT_NAME)
+        with open(shortcut, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(shortcut, 0o755)
+        created.append(shortcut)
+
+    if shutil.which("update-desktop-database"):
+        proxy_mod._run_quiet(["update-desktop-database", apps_dir], timeout_s=3.0)
+
+    out = {"ok": True, "created": created, "icon": icon, "desktop_bin": desktop_bin}
+    _emit(
+        out,
+        bool(getattr(args, "json", False)),
+        lambda d: print("已安装 Linux 桌面直启入口：\n" + "\n".join(f"  - {p}" for p in d["created"])),
+    )
     return 0
 
 
@@ -779,6 +948,28 @@ def _linux_uninstall_desktop(args):
     if sys.platform != "linux":
         print("uninstall-desktop 仅适用于 Linux。")
         return 0
+    targets = [
+        os.path.join(proxy_mod.xdg_applications_dir(), proxy_mod.DESKTOP_ENTRY_NAME),
+        os.path.join(proxy_mod.xdg_desktop_dir(), proxy_mod.DESKTOP_SHORTCUT_NAME),
+    ]
+    removed = []
+    for path in targets:
+        if proxy_mod.is_managed_desktop_file(path):
+            os.unlink(path)
+            removed.append(path)
+    if removed and shutil.which("update-desktop-database"):
+        proxy_mod._run_quiet(["update-desktop-database", proxy_mod.xdg_applications_dir()], timeout_s=3.0)
+
+    out = {"ok": True, "removed": removed}
+    _emit(
+        out,
+        bool(getattr(args, "json", False)),
+        lambda d: print(
+            "已移除桌面直启入口：\n" + "\n".join(f"  - {p}" for p in d["removed"])
+            if d["removed"]
+            else "未发现由 hakimi 创建的桌面直启入口。"
+        ),
+    )
     return 0
 
 
@@ -786,6 +977,53 @@ def _linux_install_wrapper(args):
     if sys.platform != "linux":
         print("install-wrapper 仅适用于 Linux。")
         return 0
+    bin_dir = os.path.abspath(
+        os.path.expanduser(getattr(args, "bin_dir", None) or os.path.join(os.path.expanduser("~"), ".local", "bin"))
+    )
+    agy_path = os.path.join(bin_dir, "agy")
+    real_path = os.path.join(bin_dir, "agy.real")
+    script_path = os.path.abspath(__file__)
+
+    if not os.path.exists(agy_path) and not os.path.exists(real_path):
+        print(f"未在 {bin_dir} 找到 agy，请先确认 agy 安装路径或通过 --bin-dir 指定。", file=sys.stderr)
+        return 1
+
+    if proxy_mod.is_our_wrapper(agy_path):
+        if not proxy_mod.is_executable_file(real_path):
+            print(f"检测到包装器但缺少真实二进制：{real_path}", file=sys.stderr)
+            return 1
+    else:
+        if os.path.exists(real_path) and not getattr(args, "force", False):
+            print(f"{real_path} 已存在（可能是 agy 更新后的旧备份），确认覆盖请加 --force。", file=sys.stderr)
+            return 1
+        if not proxy_mod.is_executable_file(agy_path):
+            print(f"目标不可执行：{agy_path}", file=sys.stderr)
+            return 1
+        os.replace(agy_path, real_path)
+
+    wrapper_content = proxy_mod.build_agy_wrapper_script(script_path, real_path)
+    fd, tmp = tempfile.mkstemp(prefix=".agy.wrapper.", dir=bin_dir)
+    try:
+        os.chmod(tmp, 0o755)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(wrapper_content)
+        os.replace(tmp, agy_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    out = {"ok": True, "wrapper": agy_path, "real_binary": real_path}
+    _emit(
+        out,
+        bool(getattr(args, "json", False)),
+        lambda d: print(
+            f"已安装 agy 代理包装器：{d['wrapper']} -> {d['real_binary']}\n"
+            "现在直接运行 agy 即可自动启用免 TUN 代理（与 hakimi-linux.py 的 agy.real 补丁扫描兼容）。"
+        ),
+    )
     return 0
 
 
@@ -793,6 +1031,26 @@ def _linux_uninstall_wrapper(args):
     if sys.platform != "linux":
         print("uninstall-wrapper 仅适用于 Linux。")
         return 0
+    bin_dir = os.path.abspath(
+        os.path.expanduser(getattr(args, "bin_dir", None) or os.path.join(os.path.expanduser("~"), ".local", "bin"))
+    )
+    agy_path = os.path.join(bin_dir, "agy")
+    real_path = os.path.join(bin_dir, "agy.real")
+
+    if not proxy_mod.is_our_wrapper(agy_path):
+        msg = "当前 agy 不是代理包装器（可能已卸载或已被 agy update 替换为新版二进制），未做修改。"
+        _emit({"ok": False, "restored": False, "message": msg}, bool(getattr(args, "json", False)),
+              lambda d: print(d["message"], file=sys.stderr))
+        return 1
+    if not proxy_mod.is_executable_file(real_path):
+        msg = f"缺少原始二进制 {real_path}，拒绝删除包装器。"
+        _emit({"ok": False, "restored": False, "message": msg}, bool(getattr(args, "json", False)),
+              lambda d: print(d["message"], file=sys.stderr))
+        return 1
+
+    os.replace(real_path, agy_path)
+    out = {"ok": True, "restored": True, "binary": agy_path}
+    _emit(out, bool(getattr(args, "json", False)), lambda d: print(f"已还原原始 agy 二进制：{d['binary']}"))
     return 0
 
 
@@ -889,9 +1147,18 @@ def _summarize(targets: list) -> dict:
 def _add_proxy_override_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--proxy", metavar="URL", help="代理地址（http/https/socks5/socks5h）")
     p.add_argument("--no-proxy", action="store_true", help="强制直连，不使用代理")
+    p.add_argument("--auto", action="store_true", help="强制重新自动检测本机可用代理")
     p.add_argument("--bypass", metavar="LIST", help="代理绕过列表（逗号分隔）")
+    p.add_argument(
+        "--force-http1", dest="force_http1", action="store_true", default=None,
+        help="强制 Go 后端使用 HTTP/1.1（注入 GODEBUG=http2client=0）",
+    )
+    p.add_argument(
+        "--no-force-http1", dest="force_http1", action="store_false", default=None,
+        help="不注入 GODEBUG=http2client=0",
+    )
     p.add_argument("--verify-url", metavar="URL", help="连通性验证目标（默认 googleapis）")
-    p.add_argument("--ca-file", metavar="PATH", help="自定义 CA 证书文件")
+    p.add_argument("--ca-file", metavar="PATH", help=argparse.SUPPRESS)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -901,7 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--version", action="version", version=f"hakimi {TOOL_VERSION}")
-    ap.add_argument("--json", action="store_true", help="JSON 格式输出")
+    ap.add_argument("--json", dest="root_json", action="store_true", help="JSON 格式输出")
 
     sub = ap.add_subparsers(dest="cmd")
 
@@ -915,6 +1182,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--stop-running", action="store_true", help="补丁前自动停止占用进程")
     p_up.add_argument("--sign-identity", metavar="ID", help="macOS codesign 签名身份")
     p_up.add_argument("--binary", metavar="PATH", action="append", help="指定目标路径")
+    p_up.add_argument("--glob", metavar="PATTERN", action="append")
+    p_up.add_argument("--quiet", "-q", action="store_true")
     _add_proxy_override_args(p_up)
     p_up.add_argument("--json", action="store_true")
 
@@ -925,6 +1194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--no-cli", action="store_true")
     p_st.add_argument("--no-hub", action="store_true")
     p_st.add_argument("--no-desktop", action="store_true")
+    p_st.add_argument("--quiet", "-q", action="store_true")
     p_st.add_argument("--json", action="store_true")
 
     # patch
@@ -937,12 +1207,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_pa.add_argument("--glob", metavar="PATTERN", action="append")
     p_pa.add_argument("--no-cli", action="store_true")
     p_pa.add_argument("--no-hub", action="store_true")
+    p_pa.add_argument("--quiet", "-q", action="store_true")
     p_pa.add_argument("--json", action="store_true")
 
     # restore
     p_re = sub.add_parser("restore", help="从备份还原")
     p_re.add_argument("--force", action="store_true")
     p_re.add_argument("--binary", metavar="PATH", action="append")
+    p_re.add_argument("--glob", metavar="PATTERN", action="append")
+    p_re.add_argument("--no-cli", action="store_true")
+    p_re.add_argument("--no-hub", action="store_true")
+    p_re.add_argument("--no-desktop", action="store_true")
+    p_re.add_argument("--quiet", "-q", action="store_true")
     p_re.add_argument("--json", action="store_true")
 
     # doctor
@@ -955,7 +1231,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # proxy
     p_pr = sub.add_parser("proxy", help="代理管理子命令族")
-    p_pr.add_argument("--json", action="store_true")
+    p_pr.add_argument("--json", dest="proxy_root_json", action="store_true")
     proxy_sub = p_pr.add_subparsers(dest="proxy_cmd")
 
     # proxy status
@@ -966,7 +1242,10 @@ def build_parser() -> argparse.ArgumentParser:
     # proxy detect
     p_pd = proxy_sub.add_parser("detect")
     p_pd.add_argument("--save", action="store_true")
-    p_pd.add_argument("--timeout-ms", type=int, default=4500, metavar="MS")
+    p_pd.add_argument("--ports", metavar="PORTS", help="自定义扫描端口列表（逗号分隔）")
+    p_pd.add_argument("--timeout", type=int, default=None, metavar="MS")
+    p_pd.add_argument("--timeout-ms", type=int, default=None, metavar="MS")
+    p_pd.add_argument("--tunnel-only", action="store_true")
     _add_proxy_override_args(p_pd)
     p_pd.add_argument("--json", action="store_true")
 
@@ -974,16 +1253,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt = proxy_sub.add_parser("test")
     p_pt.add_argument("proxy_url", nargs="?", metavar="URL")
     p_pt.add_argument("--verify-url", metavar="URL")
-    p_pt.add_argument("--ca-file", metavar="PATH")
+    p_pt.add_argument("--timeout", type=int, default=4500, metavar="MS")
+    p_pt.add_argument("--tunnel-only", action="store_true")
+    p_pt.add_argument("--auto", action="store_true")
+    p_pt.add_argument("--ca-file", metavar="PATH", help=argparse.SUPPRESS)
     p_pt.add_argument("--json", action="store_true")
 
     # proxy config
     p_pc = proxy_sub.add_parser("config")
-    _add_proxy_override_args(p_pc)
-    p_pc.add_argument("--auto-detect", type=lambda x: x.lower() in ("1", "true", "yes"),
-                      metavar="BOOL")
-    p_pc.add_argument("--force-http1", type=lambda x: x.lower() in ("1", "true", "yes"),
-                      metavar="BOOL")
+    p_pc.add_argument("--proxy", metavar="URL", help="设置代理地址（传空字符串清空固定地址）")
+    p_pc.add_argument("--no-proxy", action="store_true", help="禁用代理")
+    p_pc.add_argument("--bypass", metavar="LIST", help="绕过代理列表（逗号分隔）")
+    p_pc.add_argument("--verify-url", metavar="URL", help="自定义连通性验证地址")
+    p_pc.add_argument("--enable", dest="enabled", action="store_true", default=None)
+    p_pc.add_argument("--disable", dest="enabled", action="store_false", default=None)
+    p_pc.add_argument("--auto-detect", dest="auto_detect", action="store_true", default=None)
+    p_pc.add_argument("--no-auto-detect", dest="auto_detect", action="store_false", default=None)
+    p_pc.add_argument("--force-http1", dest="force_http1", action="store_true", default=None)
+    p_pc.add_argument("--no-force-http1", dest="force_http1", action="store_false", default=None)
+    p_pc.add_argument("--debug-port", dest="debug_port", action="store_true", default=None)
+    p_pc.add_argument("--no-debug-port", dest="debug_port", action="store_false", default=None)
+    p_pc.add_argument("--clear", action="store_true", help="删除配置文件恢复默认")
     p_pc.add_argument("--json", action="store_true")
 
     # proxy env
@@ -993,24 +1283,45 @@ def build_parser() -> argparse.ArgumentParser:
     _add_proxy_override_args(p_pe)
     p_pe.add_argument("--json", action="store_true")
 
-    # proxy agy
+    # proxy agy（可选参数必须在 REMAINDER 之前定义，兼容 --binary "$REAL_AGY" -- "$@"）
     p_pa2 = proxy_sub.add_parser("agy")
     _add_proxy_override_args(p_pa2)
-    p_pa2.add_argument("extra_args", nargs=argparse.REMAINDER)
+    p_pa2.add_argument("--binary", metavar="PATH", help="显式指定 agy 二进制路径")
+    p_pa2.add_argument("--dry-run", action="store_true", help="仅预览启动计划，不实际执行")
     p_pa2.add_argument("--json", action="store_true")
+    p_pa2.add_argument("extra_args", nargs=argparse.REMAINDER, help="透传给 agy 的参数（建议用 -- 分隔）")
 
     # proxy desktop
     p_pde = proxy_sub.add_parser("desktop")
+    _add_proxy_override_args(p_pde)
     p_pde.add_argument("--app", metavar="PATH")
+    p_pde.add_argument("--debug-port", dest="debug_port", action="store_true", default=None)
+    p_pde.add_argument("--no-debug-port", dest="debug_port", action="store_false", default=None)
     p_pde.add_argument("--restart", action="store_true")
     p_pde.add_argument("--dry-run", action="store_true")
-    _add_proxy_override_args(p_pde)
     p_pde.add_argument("--json", action="store_true")
+    p_pde.add_argument("extra_args", nargs=argparse.REMAINDER, help="透传给桌面端的额外参数")
 
-    # Linux 安装子命令
-    for name in ("install-desktop", "uninstall-desktop", "install-wrapper", "uninstall-wrapper"):
-        ps = proxy_sub.add_parser(name)
-        ps.add_argument("--json", action="store_true")
+    # Linux 安装子命令（保持与原 agy-proxy.py 参数完全兼容）
+    p_id = proxy_sub.add_parser("install-desktop")
+    p_id.add_argument("--app", metavar="PATH")
+    p_id.add_argument("--icon", metavar="ICON")
+    p_id.add_argument("--debug-port", dest="debug_port", action="store_true", default=None)
+    p_id.add_argument("--no-debug-port", dest="debug_port", action="store_false", default=None)
+    p_id.add_argument("--desktop-shortcut", action="store_true")
+    p_id.add_argument("--json", action="store_true")
+
+    p_ud = proxy_sub.add_parser("uninstall-desktop")
+    p_ud.add_argument("--json", action="store_true")
+
+    p_iw = proxy_sub.add_parser("install-wrapper")
+    p_iw.add_argument("--bin-dir", metavar="DIR")
+    p_iw.add_argument("--force", action="store_true")
+    p_iw.add_argument("--json", action="store_true")
+
+    p_uw = proxy_sub.add_parser("uninstall-wrapper")
+    p_uw.add_argument("--bin-dir", metavar="DIR")
+    p_uw.add_argument("--json", action="store_true")
 
     # install-timer / timer-status / uninstall-timer
     p_it = sub.add_parser("install-timer")
@@ -1035,26 +1346,33 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
 
+    # 合并顶层 / proxy 层 / 子命令层 --json
+    args.json = bool(
+        getattr(args, "json", False)
+        or getattr(args, "root_json", False)
+        or getattr(args, "proxy_root_json", False)
+    )
+
     # 无参数 → 默认 up
     if args.cmd is None:
         args.cmd = "up"
         args.dry_run = False
         args.no_launch = False
         args.no_desktop = False
+        args.no_cli = False
+        args.no_hub = False
         args.stop_running = False
         args.sign_identity = None
         args.binary = None
+        args.glob = None
+        args.quiet = False
         args.proxy = None
         args.no_proxy = False
+        args.auto = False
         args.bypass = None
+        args.force_http1 = None
         args.verify_url = None
         args.ca_file = None
-        if not hasattr(args, "json") or args.json is None:
-            args.json = False
-
-    # 传播顶层 --json 到子命令（若子命令未指定）
-    if getattr(args, "json", False) and not getattr(args, "json", False):
-        args.json = True
 
     dispatch = {
         "up": cmd_up,

@@ -10,6 +10,7 @@
 
 import os
 import re
+import shutil
 import socket
 import ssl
 import struct
@@ -942,7 +943,37 @@ class ShellExportTests(unittest.TestCase):
     def test_powershell_export(self):
         spec = proxy_mod.build_proxy_spec("http://127.0.0.1:7897")
         out = proxy_mod.render_env_exports(spec, "powershell")
-        self.assertIn("HTTP_PROXY", out)
+        self.assertIn("$env:HTTP_PROXY = 'http://127.0.0.1:7897'", out)
+        self.assertNotIn("export ", out)
+
+    def test_cmd_export_and_unset(self):
+        spec = proxy_mod.build_proxy_spec("http://127.0.0.1:7897")
+        out = proxy_mod.render_env_exports(spec, "cmd")
+        self.assertIn('set "HTTP_PROXY=http://127.0.0.1:7897"', out)
+        unset_out = proxy_mod.render_env_exports(None, "cmd", unset=True)
+        self.assertIn('set "HTTP_PROXY="', unset_out)
+        ps_unset = proxy_mod.render_env_exports(None, "powershell", unset=True)
+        self.assertIn("Remove-Item Env:HTTP_PROXY", ps_unset)
+
+    def test_discover_agy_binary_skips_wrapper_and_rejects_explicit_wrapper(self):
+        td = tempfile.mkdtemp(prefix="hakimi-wrap-")
+        try:
+            real_bin = os.path.join(td, "agy.real")
+            wrap_bin = os.path.join(td, "agy")
+            with open(real_bin, "wb") as fh:
+                fh.write(b"\x7fELF\x02\x01" + b"\x00" * 122)
+            os.chmod(real_bin, 0o755)
+            with open(wrap_bin, "w", encoding="utf-8") as fh:
+                fh.write(proxy_mod.build_agy_wrapper_script("/tmp/hakimi-linux.py", real_bin))
+            os.chmod(wrap_bin, 0o755)
+
+            self.assertEqual(proxy_mod.discover_agy_binary(real_bin), real_bin)
+            with self.assertRaises(ValueError):
+                proxy_mod.discover_agy_binary(wrap_bin)
+            with mock.patch.dict(os.environ, {"AGY_CLI_BIN": wrap_bin}, clear=False):
+                self.assertEqual(proxy_mod.discover_agy_binary(), real_bin)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 
     def test_unset_removes_all(self):
         out = proxy_mod.render_env_exports(None, "sh", unset=True)

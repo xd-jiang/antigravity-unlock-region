@@ -47,8 +47,8 @@ class TempHomeTestCase(unittest.TestCase):
         self._env.stop()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def write_file(self, path, content=b"\x00" * 128, mode=0o755):
-        """创建测试文件并返回路径。"""
+    def write_file(self, path, content=b"\x7fELF\x02\x01" + b"\x00" * 122, mode=0o755):
+        """创建测试文件并返回路径（默认写入合法 64 位 ELF 魔数头）。"""
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "wb") as fh:
             fh.write(content)
@@ -149,6 +149,18 @@ class TargetDiscoveryTests(TempHomeTestCase):
         found = adapter.discover_targets()
         paths = {t["real_path"] for t in found}
         self.assertIn(os.path.realpath(agy), paths)
+
+    def test_auto_discovery_skips_shell_wrapper_and_finds_agy_real(self):
+        """自动发现必须跳过 agy 代理 shell wrapper，只纳入真实二进制 agy.real。"""
+        wrapper = self.write_file(
+            os.path.join(self.home, ".local", "bin", "agy"),
+            content=b"#!/bin/sh\n# agy-proxy-wrapper\nexec /usr/bin/env python3 /x agy --binary /y -- \"$@\"\n",
+        )
+        real = self.write_file(os.path.join(self.home, ".local", "bin", "agy.real"))
+        found = adapter.discover_targets()
+        paths = {t["real_path"] for t in found}
+        self.assertNotIn(os.path.realpath(wrapper), paths)
+        self.assertIn(os.path.realpath(real), paths)
 
     def test_discovers_hub_language_server(self):
         ls = self.write_file(
