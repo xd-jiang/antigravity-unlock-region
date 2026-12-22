@@ -1,34 +1,32 @@
-"""test_cli_e2e.py — 端到端 CLI 契约测试
-
-通过真实子进程调用 hakimi-linux.py 及兼容层，校验：
-- 无参默认傻瓜式 up（--dry-run）
-- 全子命令退出码（status/patch/restore/doctor/proxy/install-timer）
-- JSON 输出契约
-- linux/hakimi-linux.py 与 linux/agy-proxy.py 兼容层转发
-- bash -n 语法校验 (linux/*.sh)
-- compileall 全模块语法校验
-"""
+"""通过真实子进程验证唯一 CLI 入口、退出码、JSON 和 Linux 托管集成。"""
 
 import json
 import os
+import shlex
+import shutil
+import socketserver
 import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from core import platform_adapter as adapter
+from tests import fixtures
+
 ROOT = Path(__file__).resolve().parent.parent
-ENTRY = ROOT / "hakimi-linux.py"
+ENTRY = ROOT / "unlock-region.py"
 PYTHON = sys.executable
 
 
 def _run(args, env=None, timeout=30):
     """运行子进程，返回 (returncode, stdout, stderr)。"""
-    merged_env = {**os.environ, **(env or {})}
+    merged_env = {**os.environ, **(env or {}), "PYTHONIOENCODING": "utf-8"}
     r = subprocess.run(
         [PYTHON, str(ENTRY), *args],
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=timeout,
         env=merged_env,
     )
@@ -38,7 +36,13 @@ def _run(args, env=None, timeout=30):
 def _tmp_state():
     """返回一个临时状态目录的 env 覆盖。"""
     td = tempfile.mkdtemp(prefix="hakimi-e2e-")
-    return td, {"HAKIMI_STATE_DIR": td, "HAKIMI_LINUX_STATE_DIR": td}
+    return td, {
+        "HOME": td,
+        "USERPROFILE": td,
+        "HAKIMI_STATE_DIR": td,
+        "HAKIMI_LINUX_STATE_DIR": td,
+        "HAKIMI_PROXY_CONFIG": os.path.join(td, "proxy.json"),
+    }
 
 
 class CompileAllTest(unittest.TestCase):
@@ -47,29 +51,29 @@ class CompileAllTest(unittest.TestCase):
     def test_compileall_core(self):
         r = subprocess.run(
             [PYTHON, "-m", "compileall", "-q",
-             str(ROOT / "hakimi-linux.py"),
+             str(ENTRY),
              str(ROOT / "core"),
-             str(ROOT / "linux"),
              str(ROOT / "tests")],
             capture_output=True, text=True
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
-class ShellSyntaxTest(unittest.TestCase):
-    """bash -n 语法校验 linux/*.sh。"""
+class EntryPointLayoutTest(unittest.TestCase):
+    """仓库只提供一个 CLI 入口，不保留旧转发脚本。"""
 
-    def _check_sh(self, path):
-        if not shutil_which("bash"):
-            self.skipTest("bash not available")
-        r = subprocess.run(["bash", "-n", str(path)], capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-
-    def test_hakimi_linux_sh(self):
-        self._check_sh(ROOT / "linux" / "hakimi-linux.sh")
-
-    def test_agy_proxy_sh(self):
-        self._check_sh(ROOT / "linux" / "agy-proxy.sh")
+    def test_no_legacy_entry_points(self):
+        for name in (
+            "hakimi-linux.py",
+            "linux/hakimi-linux.py",
+            "linux/hakimi-linux.sh",
+            "linux/agy-proxy.py",
+            "linux/agy-proxy.sh",
+            "windows/hakimi.bat",
+            "windows/agy-proxy.bat",
+        ):
+            with self.subTest(path=name):
+                self.assertFalse(os.path.lexists(ROOT / name))
 
 
 class ExitCodeTests(unittest.TestCase):
@@ -83,15 +87,18 @@ class ExitCodeTests(unittest.TestCase):
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def test_help_exits_0(self):
-        rc, out, _ = _run(["--help"], env=self._env)
-        self.assertEqual(rc, 0)
-        self.assertIn("hakimi", out.lower())
+        rc, out, err = _run(["--help"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("usage: unlock-region.py ", out)
 
     def test_status_exits_1_when_no_targets(self):
         """无目标时 status 应返回 1。"""
         env = {**self._env, "HOME": self._tmpdir}
         rc, out, _ = _run(["status", "--json", "--no-cli", "--no-hub", "--no-desktop"], env=env)
         self.assertEqual(rc, 1)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["targets"], [])
 
     def test_patch_exits_3_when_no_targets(self):
         """无目标时 patch 应返回 3（未发现可处理二进制）。"""
@@ -116,10 +123,19 @@ class ExitCodeTests(unittest.TestCase):
         self.assertIn("ok", data)
         self.assertIn("platform", data)
 
-    def test_proxy_status_exits_0_or_1(self):
-        env = {**self._env, "HOME": self._tmpdir}
-        rc, out, _ = _run(["proxy", "status", "--json"], env=env)
-        self.assertIn(rc, (0, 1))
+    def test_proxy_status_json_and_exit_code(self):
+        for flags, expected_rc in ((["--no-proxy"], 1), (["--proxy", "http://127.0.0.1:7897"], 0)):
+            with self.subTest(flags=flags):
+                rc, out, err = _run(["proxy", "status", "--json", *flags], env=self._env)
+                self.assertEqual(rc, expected_rc, err)
+                self.assertEqual(json.loads(out)["ok"], expected_rc == 0)
+
+    def test_patch_quiet_flag_accepted_for_systemd_timer(self):
+        """systemd 单元使用的 patch --quiet 必须保持可用。"""
+        rc, out, err = _run(["patch", "--quiet", "--no-cli", "--no-hub", "--no-desktop"], env=self._env)
+        self.assertEqual(rc, 3, err)
+        self.assertEqual(out, "")
+        self.assertEqual(err, "")
 
 
 class JsonContractTests(unittest.TestCase):
@@ -160,14 +176,46 @@ class JsonContractTests(unittest.TestCase):
         self.assertIn("platform", data)
         self.assertIn("targets", data)
 
-    def test_proxy_detect_json_valid(self):
-        rc, out, _ = _run(
-            ["proxy", "detect", "--json", "--timeout-ms", "500"],
-            env=self._env
-        )
+    def test_proxy_detect_json_redacts_credentials(self):
+        """真实 CLI 只在私有配置中保留连接所需的认证信息。"""
+        class ConnectStub(socketserver.StreamRequestHandler):
+            def handle(self):
+                self.request.settimeout(5)
+                while self.rfile.readline().strip():
+                    pass
+                self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+
+        with socketserver.TCPServer(("127.0.0.1", 0), ConnectStub) as server:
+            server.timeout = 8
+            port = server.server_address[1]
+            url = f"http://fixture-user:fixture-password@127.0.0.1:{port}"
+            env = {
+                **self._env, "PATH": self._tmpdir, "XDG_CONFIG_HOME": self._tmpdir,
+                "HTTP_PROXY": url, "http_proxy": url,
+                "HTTPS_PROXY": "", "https_proxy": "", "ALL_PROXY": "", "all_proxy": "",
+                # Keep the fixture independent from WSL/desktop system proxy settings.
+                "AGY_PROXY_NO_SYSTEM": "1",
+            }
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                handled = executor.submit(server.handle_request)
+                rc, out, err = _run(
+                    ["proxy", "detect", "--json", "--save", "--tunnel-only", "--ports", "0",
+                     "--verify-url", "https://127.0.0.1:1/"],
+                    env=env,
+                )
+                handled.result()
+
+        self.assertEqual(rc, 0, err)
         data = json.loads(out)
-        self.assertIn("ok", data)
-        self.assertIn("candidates", data)
+        self.assertTrue(data["ok"])
+        self.assertTrue(data["candidates"])
+        for report in [*data["candidates"], data["recommended"]]:
+            self.assertTrue(report["verified"])
+            self.assertEqual(report["url"], report["display_url"])
+        self.assertNotIn("fixture-user", out)
+        self.assertNotIn("fixture-password", out)
+        stored = json.loads(Path(self._env["HAKIMI_PROXY_CONFIG"]).read_text(encoding="utf-8"))
+        self.assertEqual(stored["url"], url)
 
     def test_up_dry_run_json_valid(self):
         """up --dry-run 必须输出含 ok / dry_run 键的合法 JSON。"""
@@ -183,130 +231,125 @@ class JsonContractTests(unittest.TestCase):
         self.assertTrue(data["dry_run"])
 
 
-class CompatLayerTests(unittest.TestCase):
-    """linux/hakimi-linux.py 和 linux/agy-proxy.py 兼容层转发测试。"""
+class ProxyCommandTests(unittest.TestCase):
+    """从唯一 CLI 入口验证代理参数透传和配置写入。"""
 
     def setUp(self):
         self._tmpdir, self._env = _tmp_state()
-        self._env["HOME"] = self._tmpdir
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self._tmpdir, ignore_errors=True)
 
-    def _run_compat(self, script_name, args, timeout=15):
-        script = ROOT / "linux" / script_name
-        r = subprocess.run(
-            [PYTHON, str(script), *args],
-            capture_output=True, text=True, timeout=timeout,
-            env={**os.environ, **self._env},
-        )
-        return r.returncode, r.stdout, r.stderr
-
-    def test_linux_hakimi_status_json(self):
-        rc, out, err = self._run_compat("hakimi-linux.py", ["status", "--json", "--no-cli", "--no-hub", "--no-desktop"])
-        data = json.loads(out)
-        self.assertIn("ok", data)
-        self.assertIn("targets", data)
-
-    def test_linux_agy_proxy_status_json(self):
-        rc, out, err = self._run_compat("agy-proxy.py", ["status", "--json"])
-        data = json.loads(out)
-        # agy-proxy.py proxy status returns proxy status
-        self.assertIn("ok", data)
-
-    def test_linux_agy_proxy_agy_binary_and_passthrough_args(self):
-        """回归测试：已安装的 ~/.local/bin/agy wrapper 会调用 agy-proxy.py agy --binary REAL -- ARGS。"""
-        fake_agy = os.path.join(self._tmpdir, "agy.real")
-        with open(fake_agy, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\necho ok\n")
-        os.chmod(fake_agy, 0o755)
-
-        rc, out, err = self._run_compat(
-            "agy-proxy.py",
-            [
-                "agy",
-                "--binary", fake_agy,
-                "--proxy", "http://127.0.0.1:7897",
-                "--dry-run", "--json",
-                "--", "--dangerously-skip-permissions", "--version",
-            ],
+    def test_agy_passthrough_args_in_dry_run(self):
+        fake_agy = Path(self._tmpdir) / "agy.real"
+        fake_agy.touch(mode=0o755)
+        extra = ["--format", "two words"]
+        rc, out, err = _run(
+            ["proxy", "agy", "--binary", str(fake_agy), "--proxy", "http://127.0.0.1:7897",
+             "--dry-run", "--json", "--", *extra],
+            env=self._env,
         )
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         self.assertTrue(data["ok"])
-        self.assertEqual(data["command"], fake_agy)
-        self.assertEqual(data["args"], ["--dangerously-skip-permissions", "--version"])
+        self.assertEqual(data["command"], str(fake_agy))
+        self.assertEqual(data["args"], extra)
         self.assertEqual(data["proxy"]["display_url"], "http://127.0.0.1:7897")
 
-    def test_linux_agy_proxy_desktop_passthrough_and_config_flags(self):
-        """回归测试：.desktop 快捷方式传 desktop -- %U，以及 config 布尔开关与 --clear。"""
-        fake_desk = os.path.join(self._tmpdir, "antigravity")
-        with open(fake_desk, "w", encoding="utf-8") as fh:
-            fh.write("#!/bin/sh\necho desk\n")
-        os.chmod(fake_desk, 0o755)
-
-        rc, out, err = self._run_compat(
-            "agy-proxy.py",
-            ["desktop", "--app", fake_desk, "--proxy", "http://127.0.0.1:7897", "--dry-run", "--json", "--", "file:///tmp/a"],
+    def test_desktop_passthrough_in_dry_run(self):
+        fake_desk = Path(self._tmpdir) / "antigravity"
+        fake_desk.touch(mode=0o755)
+        rc, out, err = _run(
+            ["proxy", "desktop", "--app", str(fake_desk), "--proxy", "http://127.0.0.1:7897",
+             "--dry-run", "--json", "--", "file:///tmp/a"],
+            env=self._env,
         )
         self.assertEqual(rc, 0, err)
         data = json.loads(out)
         self.assertTrue(data["ok"])
         self.assertIn("file:///tmp/a", data["args"])
 
-        cfg_file = os.path.join(self._tmpdir, "proxy.json")
-        env = {**os.environ, **self._env, "HAKIMI_PROXY_CONFIG": cfg_file}
-        r1 = subprocess.run(
-            [PYTHON, str(ROOT / "linux" / "agy-proxy.py"), "config",
-             "--proxy", "http://127.0.0.1:7897", "--force-http1", "--no-auto-detect", "--json"],
-            capture_output=True, text=True, timeout=15, env=env,
+    def test_config_roundtrip(self):
+        cfg_file = Path(self._env["HAKIMI_PROXY_CONFIG"])
+        rc, out, err = _run(
+            ["proxy", "config", "--proxy", "http://127.0.0.1:7897", "--force-http1",
+             "--no-auto-detect", "--json"],
+            env=self._env,
         )
-        self.assertEqual(r1.returncode, 0, r1.stderr)
-        d1 = json.loads(r1.stdout)
-        self.assertTrue(d1["config"]["force_http1"])
-        self.assertFalse(d1["config"]["auto_detect"])
-
-        r2 = subprocess.run(
-            [PYTHON, str(ROOT / "linux" / "agy-proxy.py"), "config", "--clear", "--json"],
-            capture_output=True, text=True, timeout=15, env=env,
-        )
-        self.assertEqual(r2.returncode, 0, r2.stderr)
-        self.assertFalse(os.path.exists(cfg_file))
-
-    def test_linux_install_and_uninstall_wrapper_roundtrip(self):
-        """回归测试：install-wrapper 与 uninstall-wrapper 在 Linux 真实生效且不为空操作。"""
-        if sys.platform != "linux":
-            self.skipTest("Linux only")
-        bin_dir = os.path.join(self._tmpdir, "bin")
-        os.makedirs(bin_dir, exist_ok=True)
-        agy = os.path.join(bin_dir, "agy")
-        with open(agy, "wb") as fh:
-            fh.write(b"\x7fELF\x02\x01" + b"\x00" * 122)
-        os.chmod(agy, 0o755)
-
-        rc, out, err = self._run_compat("agy-proxy.py", ["install-wrapper", "--bin-dir", bin_dir, "--json"])
         self.assertEqual(rc, 0, err)
-        self.assertTrue(os.path.exists(os.path.join(bin_dir, "agy.real")))
-        with open(agy, "r", encoding="utf-8") as fh:
-            self.assertIn("# agy-proxy-wrapper", fh.read())
+        cfg = json.loads(out)["config"]
+        self.assertTrue(cfg["force_http1"])
+        self.assertFalse(cfg["auto_detect"])
+        self.assertTrue(cfg_file.is_file())
 
-        rc2, out2, err2 = self._run_compat("agy-proxy.py", ["uninstall-wrapper", "--bin-dir", bin_dir, "--json"])
-        self.assertEqual(rc2, 0, err2)
-        self.assertFalse(os.path.exists(os.path.join(bin_dir, "agy.real")))
+        rc, out, err = _run(["proxy", "config", "--clear", "--json"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(cfg_file.exists())
 
-    def test_patch_quiet_flag_accepted_for_systemd_timer(self):
-        """回归测试：systemd timer 会调用 patch --quiet，必须正常解析。"""
-        rc, out, err = self._run_compat("hakimi-linux.py", ["patch", "--quiet", "--no-cli", "--no-hub", "--no-desktop"])
-        self.assertEqual(rc, 3, err)
-        self.assertEqual(out, "")
-        self.assertEqual(err, "")
 
-    def test_linux_hakimi_doctor_json(self):
-        rc, out, err = self._run_compat("hakimi-linux.py", ["doctor", "--json", "--no-cli", "--no-hub", "--no-desktop"])
-        data = json.loads(out)
-        self.assertIn("ok", data)
-        self.assertIn("platform", data)
+@unittest.skipUnless(sys.platform == "linux", "Linux only")
+class LinuxIntegrationTests(unittest.TestCase):
+    """生成托管文件到临时目录，不调用宿主机的 systemctl 或桌面更新器。"""
+
+    def setUp(self):
+        self._tmpdir, self._env = _tmp_state()
+        self._env.update(PATH=self._tmpdir, XDG_CONFIG_HOME=self._tmpdir, XDG_DATA_HOME=self._tmpdir)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def test_install_and_uninstall_wrapper_roundtrip(self):
+        bin_dir = Path(self._tmpdir) / "bin"
+        bin_dir.mkdir()
+        agy = bin_dir / "agy"
+        real = bin_dir / "agy.real"
+        original = b"\x7fELF\x02\x01" + b"\x00" * 122
+        agy.write_bytes(original)
+        agy.chmod(0o755)
+
+        rc, out, err = _run(["proxy", "install-wrapper", "--bin-dir", str(bin_dir), "--json"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(real.read_bytes(), original)
+        wrapper = agy.read_text(encoding="utf-8").splitlines()
+        self.assertIn("# agy-proxy-wrapper", wrapper)
+        script = next((line for line in wrapper if line.startswith("PROXY_SCRIPT=")), "")
+        self.assertEqual(shlex.split(script), [f"PROXY_SCRIPT={ENTRY}"])
+
+        rc, out, err = _run(["proxy", "uninstall-wrapper", "--bin-dir", str(bin_dir), "--json"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(real.exists())
+        self.assertEqual(agy.read_bytes(), original)
+
+    def test_install_and_uninstall_desktop_roundtrip(self):
+        fake_app = Path(self._tmpdir) / "antigravity"
+        fake_app.touch()
+        rc, out, err = _run(
+            ["proxy", "install-desktop", "--app", str(fake_app), "--icon", "antigravity", "--json"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 0, err)
+        desktop_file = Path(self._tmpdir) / "applications" / "antigravity-proxy.desktop"
+        self.assertEqual(json.loads(out)["created"], [str(desktop_file)])
+        lines = desktop_file.read_text(encoding="utf-8").splitlines()
+        command = next((line[5:] for line in lines if line.startswith("Exec=")), "")
+        self.assertEqual(shlex.split(command)[2:], [str(ENTRY), "proxy", "desktop", "--app", str(fake_app), "--", "%U"])
+
+        rc, out, err = _run(["proxy", "uninstall-desktop", "--json"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(desktop_file.exists())
+
+    def test_install_timer_uses_new_entry_point(self):
+        rc, out, err = _run(["install-timer", "--interval-minutes", "23"], env=self._env)
+        self.assertEqual(rc, 0, err)
+        systemd = Path(self._tmpdir) / "systemd" / "user"
+        service = (systemd / "hakimi-linux.service").read_text(encoding="utf-8").splitlines()
+        command = next((line[10:] for line in service if line.startswith("ExecStart=")), "")
+        args = shlex.split(command)
+        self.assertEqual(args[2:], [str(ENTRY).replace("%", "%%"), "patch", "--quiet"])
+        timer = (systemd / "hakimi-linux.timer").read_text(encoding="utf-8").splitlines()
+        self.assertIn("OnUnitActiveSec=23min", timer)
 
 
 class UpDryRunPatchLifecycleTest(unittest.TestCase):
@@ -315,24 +358,103 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
     """
 
     def setUp(self):
-        import struct, shutil
-        from tests.fixtures import elf64_x64_historical
-
         self._tmpdir, self._env = _tmp_state()
         self._home = os.path.join(self._tmpdir, "home")
         agy_dir = os.path.join(self._home, ".local", "bin")
         os.makedirs(agy_dir, exist_ok=True)
         agy_path = os.path.join(agy_dir, "agy")
-        data, _ = elf64_x64_historical()
+        data, _ = fixtures.elf64_x64_historical()
         with open(agy_path, "wb") as f:
             f.write(data)
         os.chmod(agy_path, 0o755)
         self._agy = agy_path
         self._env["HOME"] = self._home
+        self._manifest = Path(self._tmpdir) / "backups" / "manifest.json"
 
     def tearDown(self):
-        import shutil
         shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def _patch_group(self):
+        agy = Path(self._agy)
+        hub = Path(self._home) / adapter.HUB_DIR_NAME / "bin" / "test" / "language_server"
+        desktop = agy.parent / "language_server_linux"
+        hub.parent.mkdir(parents=True)
+        original = agy.read_bytes()
+        hub.write_bytes(original)
+        desktop.write_bytes(original)
+        args = ["patch", "--json"]
+        for path in (agy, hub, desktop):
+            args.extend(["--binary", str(path)])
+        rc, out, err = _run(args, env=self._env)
+        self.assertEqual(rc, 0, err + out)
+        return original, agy, hub, desktop
+
+    def test_restore_glob_is_path_scoped_and_empty_glob_never_restores_all(self):
+        original, agy, hub, desktop = self._patch_group()
+        patched = agy.read_bytes()
+        for pattern in ("missing*", "*/language_server*"):
+            rc, out, err = _run(["restore", "--json", "--glob", str(Path(self._home) / pattern)], env=self._env)
+            self.assertEqual(rc, 1, err + out)
+            self.assertFalse(json.loads(out)["ok"])
+            self.assertTrue(all(path.read_bytes() == patched for path in (agy, hub, desktop)))
+        rc, out, err = _run(["restore", "--json", "--glob", str(agy.parent / "ag?")], env=self._env)
+        self.assertEqual(rc, 0, err + out)
+        self.assertEqual(agy.read_bytes(), original)
+        self.assertEqual(hub.read_bytes(), patched)
+        self.assertEqual(desktop.read_bytes(), patched)
+
+    def test_restore_with_exclusions_only_and_missing_binary(self):
+        original, agy, hub, desktop = self._patch_group()
+        patched = agy.read_bytes()
+        for flags, target in ((["--no-cli", "--no-desktop"], hub),
+                              (["--no-cli", "--no-hub"], desktop)):
+            rc, out, err = _run(["restore", "--json", *flags], env=self._env)
+            self.assertEqual(rc, 0, err + out)
+            self.assertEqual([r["path"] for r in json.loads(out)["results"]], [adapter.norm_path(target)])
+            self.assertEqual(target.read_bytes(), original)
+            self.assertEqual(agy.read_bytes(), patched)
+        rc, out, err = _run(["restore", "--json", "--binary", str(agy.parent / "missing")], env=self._env)
+        self.assertEqual(rc, 1, err + out)
+        self.assertFalse(json.loads(out)["results"][0]["ok"])
+        self.assertEqual(agy.read_bytes(), patched)
+
+    def test_doctor_checks_only_requested_backups_and_fails_on_missing_one(self):
+        _, agy, hub, _ = self._patch_group()
+        manifest = json.loads(self._manifest.read_text(encoding="utf-8"))
+        manifest["entries"][adapter.norm_path(hub)]["backup"] = str(hub.parent / "missing.orig")
+        self._manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        for flag, path, code in (("--binary", agy, 0), ("--glob", hub, 1)):
+            rc, out, err = _run(["doctor", flag, str(path), "--json"], env=self._env)
+            report = json.loads(out)
+            self.assertEqual(rc, code, err + out)
+            self.assertEqual(report["ok"], code == 0)
+            self.assertEqual(report["backup_ok"], code == 0)
+            self.assertEqual(report["summary"]["total"], 1)
+
+    def test_invalid_manifest_never_silently_replaced(self):
+        original = Path(self._agy).read_bytes()
+        self._manifest.parent.mkdir()
+        for invalid in ('{', '{"entries":{"invalid":{}}}'):
+            self._manifest.write_text(invalid, encoding="utf-8")
+            for cmd in ("doctor", "restore", "patch"):
+                rc, out, err = _run([cmd, "--binary", self._agy, "--json"], env=self._env)
+                self.assertEqual(rc, 1, cmd + err + out)
+                self.assertFalse(json.loads(out)["ok"])
+                self.assertIn("清单", out)
+                self.assertEqual(self._manifest.read_text(encoding="utf-8"), invalid)
+                self.assertEqual(Path(self._agy).read_bytes(), original)
+
+    def test_lock_contention_refuses_writes_but_not_preview(self):
+        from unittest import mock
+        original = Path(self._agy).read_bytes()
+        with mock.patch.dict(os.environ, self._env), adapter.manifest_lock():
+            for cmd in ("patch", "restore"):
+                rc, out, err = _run([cmd, "--binary", self._agy, "--json"], env=self._env)
+                self.assertEqual(rc, 1, err + out)
+                self.assertIn("另一进程", out)
+            rc, out, err = _run(["patch", "--binary", self._agy, "--dry-run", "--json"], env=self._env)
+            self.assertEqual(rc, 0, err + out)
+        self.assertEqual(Path(self._agy).read_bytes(), original)
 
     def test_lifecycle_status_patch_restore(self):
         # 只针对合成二进制:显式 --binary 禁用自动发现,避免扫到 PATH 中的真实目标
@@ -357,6 +479,7 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
         with open(self._agy, "rb") as f:
             after_dry = f.read()
         self.assertEqual(before, after_dry, "dry-run 不应改变文件")
+        self.assertFalse(self._manifest.parent.exists())
 
         # 3. patch -> 返回 0，文件被修改
         rc, out, _ = _run(["patch", "--json"] + scope, env=self._env)
@@ -376,13 +499,13 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
         self.assertIsNotNone(agy_target)
         self.assertEqual(agy_target["status"], "patched")
 
-        # 5. doctor --json -> 返回 0 或 1，输出合法 JSON
+        # 5. doctor 仅诊断显式指定的目标及相应备份。
         rc, out, _ = _run(["doctor", "--json"] + scope, env=self._env)
-        self.assertIn(rc, (0, 1))
+        self.assertEqual(rc, 0, out)
         data = json.loads(out)
-        self.assertIn("platform", data)
+        self.assertEqual(data["summary"]["patched"], 1)
 
-        # 6. restore -> 还原成功(restore 无 --no-cli/--no-hub 参数,单独构造)
+        # 6. restore -> 还原成功
         rc, out, _ = _run(["restore", "--json", "--binary", self._agy], env=self._env)
         self.assertEqual(rc, 0, out)
         data = json.loads(out)
@@ -411,30 +534,11 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
 
 
 class InstallTimerTest(unittest.TestCase):
-    """install-timer 在 Linux 返回明确结果，非 Linux 返回友好提示且退出 0 或 1。"""
-
-    def test_install_timer_runs_without_crash(self):
-        td = tempfile.mkdtemp(prefix="hakimi-timer-")
-        try:
-            env = {
-                **os.environ,
-                "HAKIMI_STATE_DIR": td,
-                "HOME": td,
-                "XDG_CONFIG_HOME": os.path.join(td, ".config"),
-            }
-            r = subprocess.run(
-                [PYTHON, str(ENTRY), "install-timer", "--dry-run"],
-                capture_output=True, text=True, timeout=15, env=env
-            )
-            self.assertIn(r.returncode, (0, 1, 2))
-        finally:
-            import shutil
-            shutil.rmtree(td, ignore_errors=True)
-
-
-def shutil_which(name):
-    import shutil
-    return shutil.which(name)
+    @unittest.skipIf(sys.platform == "linux", "Non-Linux guidance")
+    def test_install_timer_on_non_linux(self):
+        rc, out, err = _run(["install-timer"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("Linux", out)
 
 
 if __name__ == "__main__":

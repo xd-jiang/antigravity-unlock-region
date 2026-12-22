@@ -964,7 +964,7 @@ class ShellExportTests(unittest.TestCase):
                 fh.write(b"\x7fELF\x02\x01" + b"\x00" * 122)
             os.chmod(real_bin, 0o755)
             with open(wrap_bin, "w", encoding="utf-8") as fh:
-                fh.write(proxy_mod.build_agy_wrapper_script("/tmp/hakimi-linux.py", real_bin))
+                fh.write(proxy_mod.build_agy_wrapper_script(os.path.join(td, "unlock-region.py"), real_bin))
             os.chmod(wrap_bin, 0o755)
 
             self.assertEqual(proxy_mod.discover_agy_binary(real_bin), real_bin)

@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from core import platform_adapter as adapter
@@ -265,7 +266,11 @@ class AtomicWriteTests(TempHomeTestCase):
         adapter.atomic_write(target, b"B" * 200)
         with open(target, "rb") as fh:
             self.assertEqual(fh.read(), b"B" * 200)
-        self.assertEqual(stat.S_IMODE(os.stat(target).st_mode), 0o755)
+        mode = stat.S_IMODE(os.stat(target).st_mode)
+        if os.name == "nt":
+            self.assertTrue(mode & stat.S_IWRITE)
+        else:
+            self.assertEqual(mode, 0o755)
 
     def test_atomic_write_leaves_no_temp_files(self):
         target = self.write_file(os.path.join(self.tmp, "bin", "agy"))
@@ -311,9 +316,42 @@ class BackupRestoreTests(TempHomeTestCase):
     def test_backup_is_read_only(self):
         target = self.write_file(os.path.join(self.tmp, "bin", "agy"), b"ORIGINAL" * 20)
         backup = adapter.make_backup(target)
-        if os.name != "nt":
-            mode = stat.S_IMODE(os.stat(backup).st_mode)
-            self.assertFalse(mode & stat.S_IWUSR)
+        mode = stat.S_IMODE(os.stat(backup).st_mode)
+        self.assertFalse(mode & stat.S_IWUSR)
+
+    def test_restore_is_idempotent_on_original_bytes(self):
+        target = self.write_file(os.path.join(self.tmp, "bin", "agy"))
+        manifest = adapter.load_manifest()
+        adapter.record_backup_entry(manifest, target, adapter.sha256_file(target), "a" * 64)
+        before = os.stat(target).st_ino
+        self.assertEqual(adapter.restore_from_backup(target, manifest)["status"], "unpatched")
+        self.assertEqual(os.stat(target).st_ino, before)
+
+    def test_force_does_not_allow_writes_to_protected_paths(self):
+        target = self.write_file(os.path.join(self.tmp, "bin", "agy"), b"original")
+        entry = adapter.record_backup_entry(adapter.load_manifest(), target, adapter.sha256_file(target), "a" * 64)
+        for name in ("copy.orig", "archive.orig/bin/agy", "Antigravity.app/Contents/MacOS/Antigravity"):
+            path = self.write_file(os.path.join(self.tmp, name), b"unchanged")
+            manifest = {"entries": {adapter.norm_path(path): entry}}
+            with self.assertRaises(adapter.AdapterError):
+                adapter.restore_from_backup(path, manifest, force=True)
+            with self.assertRaises(adapter.AdapterError):
+                adapter.atomic_write(path, b"blocked")
+            self.assertEqual(Path(path).read_bytes(), b"unchanged")
+
+    @unittest.skipIf(os.name == "nt", "Windows 符号链接需要特殊权限")
+    def test_backup_symlinks_rejected_for_creation_and_restore(self):
+        target = self.write_file(os.path.join(self.tmp, "bin", "agy"))
+        digest = adapter.sha256_file(target)
+        os.makedirs(adapter.backup_dir())
+        backup = Path(adapter.backup_dir()) / f"agy.{digest[:12]}.orig"
+        backup.symlink_to(target)
+        with self.assertRaises(adapter.AdapterError):
+            adapter.make_backup(target)
+        manifest = {"entries": {adapter.norm_path(target): {"backup": str(backup), "original_sha256": digest}}}
+        with self.assertRaises(adapter.AdapterError):
+            adapter.restore_from_backup(target, manifest, force=True)
+        self.assertTrue(os.stat(target).st_mode & stat.S_IWUSR)
 
     def test_restore_refuses_downgrade_without_force(self):
         target = self.write_file(os.path.join(self.tmp, "bin", "agy"), b"ORIGINAL" * 20)
@@ -322,6 +360,7 @@ class BackupRestoreTests(TempHomeTestCase):
         adapter.record_backup_entry(manifest, target, original_sha, "deadbeef" * 8)
 
         # 目标已被官方更新:sha256 与 patched_sha256 不一致
+        Path(target).write_bytes(b"UPDATED")
         with self.assertRaises(adapter.AdapterError) as ctx:
             adapter.restore_from_backup(target, manifest)
         self.assertIn("--force", str(ctx.exception))
@@ -379,12 +418,14 @@ class CodesignTests(TempHomeTestCase):
             home_dir=self.home, state_dir=self.state, config_dir=self.config,
         )):
             self.assertTrue(adapter.needs_codesign("Mach-O"))
+            self.assertTrue(adapter.needs_codesign("MultiArch"))
             self.assertFalse(adapter.needs_codesign("ELF64"))
         with mock.patch.object(adapter, "detect_platform", return_value=adapter.PlatformInfo(
             os_name="linux", arch="x86-64", is_wsl=False, has_gui=False,
             home_dir=self.home, state_dir=self.state, config_dir=self.config,
         )):
             self.assertFalse(adapter.needs_codesign("Mach-O"))
+            self.assertFalse(adapter.needs_codesign("MultiArch"))
 
     def test_resign_uses_identity_and_verifies(self):
         calls = []
@@ -428,7 +469,7 @@ class SystemdTests(TempHomeTestCase):
             adapter.escape_systemd_exec_arg("/tmp/bad\npath")
 
     def test_install_timer_creates_units(self):
-        script = self.write_file(os.path.join(self.tmp, "hakimi-linux.py"), b"print()\n", 0o755)
+        script = self.write_file(os.path.join(self.tmp, "unlock-region.py"), b"print()\n", 0o755)
         with mock.patch.object(adapter, "detect_platform", return_value=adapter.PlatformInfo(
             os_name="linux", arch="x86-64", is_wsl=False, has_gui=False,
             home_dir=self.home, state_dir=self.state, config_dir=self.config,
@@ -437,6 +478,8 @@ class SystemdTests(TempHomeTestCase):
                 service, timer = adapter.install_timer(script, interval_minutes=30)
         self.assertTrue(os.path.exists(service))
         self.assertTrue(os.path.exists(timer))
+        with open(service, "r", encoding="utf-8") as fh:
+            self.assertIn('unlock-region.py" patch --quiet', fh.read())
         with open(timer, "r", encoding="utf-8") as fh:
             self.assertIn("OnUnitActiveSec=30min", fh.read())
 
@@ -450,7 +493,7 @@ class SystemdTests(TempHomeTestCase):
             self.assertIn("Linux", str(ctx.exception))
 
     def test_uninstall_timer_removes_units(self):
-        script = self.write_file(os.path.join(self.tmp, "hakimi-linux.py"), b"print()\n", 0o755)
+        script = self.write_file(os.path.join(self.tmp, "unlock-region.py"), b"print()\n", 0o755)
         with mock.patch.object(adapter, "detect_platform", return_value=adapter.PlatformInfo(
             os_name="linux", arch="x86-64", is_wsl=False, has_gui=False,
             home_dir=self.home, state_dir=self.state, config_dir=self.config,

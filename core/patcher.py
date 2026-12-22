@@ -242,6 +242,8 @@ def _pe_container(data):
     opt = pe + 24
     if opt + opt_size > len(data):
         raise PatchError("PE 可选头越界")
+    if opt_size < 112:
+        raise PatchError("PE 可选头不完整")
     magic = struct.unpack_from("<H", data, opt)[0]
     if magic != 0x20B:
         raise PatchError(f"仅支持 PE32+(64 位),当前可选头魔数 {magic:#x}")
@@ -254,7 +256,7 @@ def _pe_container(data):
     has_authenticode = False
     if num_dirs > 4:
         dir_off = opt + 112 + 4 * 8
-        if dir_off + 8 <= len(data):
+        if dir_off + 8 <= opt + opt_size:
             has_authenticode = struct.unpack_from("<I", data, dir_off + 4)[0] != 0
 
     sections = []
@@ -825,6 +827,10 @@ def analyze_eligibility_stub(b, fn_s, fn_e, arch, fn_name=ELIGIBILITY_FUNC):
 
 def select_region_candidate(evaluated):
     """从多个候选函数中选出唯一命中项;命中多个即判定为歧义。"""
+    hard = next((item for item in evaluated if not item[2].get("ok")
+                 and item[2].get("status") not in ("pattern_missing", "function_too_small")), None)
+    if hard is not None:
+        return hard
     ok_hits = [item for item in evaluated if item[2].get("ok")]
     if len(ok_hits) == 1:
         return ok_hits[0]
@@ -835,11 +841,7 @@ def select_region_candidate(evaluated):
             "status": "ambiguous",
             "error": f"在多个候选函数 ({names}) 中同时命中 free-tier 限制分支,为安全起见停止处理",
         }
-    hard = next(
-        (item for item in evaluated if item[2].get("status") not in ("pattern_missing", "function_too_small")),
-        None,
-    )
-    return hard if hard is not None else evaluated[0]
+    return evaluated[0]
 
 
 def evaluate_region_candidates(b, container, present):

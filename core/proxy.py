@@ -253,7 +253,7 @@ def normalize_proxy_bypass(raw):
     return combined
 
 
-def build_proxy_spec(url, bypass=DEFAULT_PROXY_BYPASS, force_http1=True, enabled=True):
+def build_proxy_spec(url, bypass=DEFAULT_PROXY_BYPASS, force_http1=True, enabled=True, direct=False):
     """构造代理规格。
 
     ``spec_key`` 用于识别"本工具托管的代理设置",必须能在不泄露凭据的前提下
@@ -276,6 +276,7 @@ def build_proxy_spec(url, bypass=DEFAULT_PROXY_BYPASS, force_http1=True, enabled
         "bypass": norm_bypass,
         "force_http1": h1,
         "spec_key": spec_key,
+        "direct": bool(direct),
     }
 
 
@@ -356,7 +357,7 @@ def build_target_env(base_env, spec, for_desktop=False):
                 env.pop("GODEBUG", None)
         return env
 
-    if env.get(MANAGED_SPEC_ENV):
+    if (spec and spec.get("direct")) or env.get(MANAGED_SPEC_ENV):
         for key in PROXY_ENV_ALL_KEYS:
             env.pop(key, None)
         env.pop(MANAGED_SPEC_ENV, None)
@@ -419,13 +420,28 @@ def _recv_http_headers(sock, max_bytes=8192):
     raise ValueError("代理响应头过大")
 
 
-def _build_socks5_connect_packet(target_host, target_port):
-    """构造 SOCKS5 CONNECT 请求包。"""
+def _build_socks5_connect_packet(target_host, target_port, remote_dns=True):
+    """构造 SOCKS5 CONNECT 请求包; ``remote_dns=False`` 时先在本地解析域名。"""
     clean = str(target_host or "").strip("[]")
     try:
         ip = ipaddress.ip_address(clean)
     except ValueError:
         ip = None
+
+    if ip is None and not remote_dns:
+        try:
+            infos = socket.getaddrinfo(clean, target_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ConnectionError("无法在本地解析验证目标域名") from exc
+        for family, _socktype, _proto, _canonname, sockaddr in infos:
+            candidate = sockaddr[0]
+            try:
+                ip = ipaddress.ip_address(candidate)
+                break
+            except ValueError:
+                continue
+        if ip is None:
+            raise ConnectionError("无法在本地解析验证目标域名")
 
     if isinstance(ip, ipaddress.IPv4Address):
         return b"\x05\x01\x00\x01" + ip.packed + struct.pack("!H", target_port)
@@ -523,7 +539,7 @@ def _open_socks5_tunnel(proxy_info, target_host, target_port, timeout_s):
             err.needs_auth = True
             raise err
 
-        sock.sendall(_build_socks5_connect_packet(target_host, target_port))
+        sock.sendall(_build_socks5_connect_packet(target_host, target_port, remote_dns=(proxy_info["protocol"] == "socks5h")))
         rver, rep, _rsv, atyp = _recv_exact(sock, 4)
         if rver != 0x05:
             raise ValueError("SOCKS5 代理返回格式异常")
@@ -665,22 +681,59 @@ def is_tcp_port_open(host, port, timeout_s=0.25):
         return False
 
 
+def _parse_https_verify_url(raw_url):
+    """安全解析验证地址;非法端口或括号不向调用方抛出 ``ValueError``。"""
+    if not isinstance(raw_url, str):
+        return None
+    value = raw_url.strip()
+    if not value or len(value) > 2048 or UNSAFE_URL_RE.search(value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() != "https" or not parsed.hostname:
+            return None
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if port is not None and not (1 <= port <= 65535):
+        return None
+    return parsed
+
+
+def mask_url_credentials(raw):
+    """隐藏文本中 URL authority 的 userinfo,包括格式错误的 URL。"""
+    value = str(raw or "")
+    redacted = re.sub(
+        r"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#@]*@)",
+        r"\1***@",
+        value,
+    )
+    return _redact_userinfo(redacted) or redacted
+
+
+def valid_https_verify_url(raw_url):
+    """返回规范化验证地址,非法地址返回 ``None``。"""
+    parsed = _parse_https_verify_url(raw_url)
+    return str(raw_url).strip() if parsed is not None else None
+
+
 def probe_proxy(raw_url, verify_url=DEFAULT_VERIFY_URL, timeout_ms=4500, tunnel_only=False, ca_file=None):
     """端到端探测代理:协议握手 + 隧道 + 目标 TLS/HEAD。"""
+    display_target = mask_url_credentials(verify_url)
     norm = normalize_proxy_url(raw_url)
     if not norm:
         return {
             "ok": False, "verified": False, "reachable": False, "tunnel_ok": False,
-            "needs_auth": False, "latency_ms": 0, "url": "", "target_url": verify_url,
+            "needs_auth": False, "latency_ms": 0, "url": "", "target_url": display_target,
             "error": "代理地址无效,请使用 http://、https://、socks5:// 或 socks5h:// 开头",
         }
 
-    target = urlsplit(verify_url)
-    if target.scheme.lower() != "https" or not target.hostname:
+    target = _parse_https_verify_url(verify_url)
+    if target is None:
         return {
             "ok": False, "verified": False, "reachable": False, "tunnel_ok": False,
             "needs_auth": False, "latency_ms": 0, "url": mask_proxy_url(norm),
-            "target_url": verify_url, "error": "验证目标必须是有效的 https:// 地址",
+            "target_url": display_target, "error": "验证目标必须是有效的 https:// 地址",
         }
 
     proxy_info = parse_normalized_proxy(norm)
@@ -717,7 +770,7 @@ def probe_proxy(raw_url, verify_url=DEFAULT_VERIFY_URL, timeout_ms=4500, tunnel_
             "ok": verified, "verified": verified, "reachable": True, "tunnel_ok": True,
             "needs_auth": False, "status_code": status_code, "http_status": http_status,
             "latency_ms": max(0, int(round((time.monotonic() - started) * 1000))),
-            "url": mask_proxy_url(norm), "target_url": verify_url,
+            "url": mask_proxy_url(norm), "target_url": display_target,
         }
     except Exception as exc:
         needs_auth = bool(getattr(exc, "needs_auth", False))
@@ -727,13 +780,18 @@ def probe_proxy(raw_url, verify_url=DEFAULT_VERIFY_URL, timeout_ms=4500, tunnel_
             msg = f"代理连接超时({proxy_info['host']}:{proxy_info['port']})"
         elif isinstance(exc, ConnectionRefusedError):
             msg = f"代理端口 {proxy_info['host']}:{proxy_info['port']} 无法连接(连接被拒绝)"
+        elif exc_status is not None:
+            msg = f"代理拒绝转发目标地址(HTTP {exc_status})"
+        elif needs_auth:
+            msg = "代理需要身份验证"
         else:
-            msg = str(exc) or exc.__class__.__name__
+            # 异常文本可能包含代理 URL 或认证头,诊断只输出稳定的错误类型。
+            msg = f"代理探测失败({exc.__class__.__name__})"
         return {
             "ok": False, "verified": False, "reachable": reachable, "tunnel_ok": tunnel_ok,
             "needs_auth": needs_auth, "status_code": exc_status or status_code, "http_status": None,
             "latency_ms": max(0, int(round((time.monotonic() - started) * 1000))),
-            "url": mask_proxy_url(norm), "target_url": verify_url, "error": msg,
+            "url": mask_proxy_url(norm), "target_url": display_target, "error": msg,
         }
     finally:
         if tunnel_sock is not None:
@@ -745,8 +803,8 @@ def probe_proxy(raw_url, verify_url=DEFAULT_VERIFY_URL, timeout_ms=4500, tunnel_
 
 def probe_direct(verify_url=DEFAULT_VERIFY_URL, timeout_ms=4500, ca_file=None):
     """探测直连 / 全局 TUN 可用性。"""
-    target = urlsplit(verify_url)
-    if target.scheme.lower() != "https" or not target.hostname:
+    target = _parse_https_verify_url(verify_url)
+    if target is None:
         return {"ok": False, "reachable": False, "status_code": None, "error": "验证目标必须是有效的 https:// 地址"}
     host = target.hostname.lower()
     port = target.port or 443
@@ -1284,7 +1342,7 @@ def detect_local_proxies(env=None, home_path=None, verify_url=DEFAULT_VERIFY_URL
     recommended = next((c for c in candidates if c["verified"]), None)
     return {
         "ok": True,
-        "verify_url": verify_url,
+        "verify_url": mask_url_credentials(verify_url),
         "candidates": candidates,
         "recommended": recommended,
     }
@@ -1388,7 +1446,7 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
     if bypass is not None:
         norm_bp = normalize_proxy_bypass(bypass)
         if not norm_bp:
-            raise ProxyError(f"无效的 bypass 规则:{bypass}")
+            raise ProxyError("无效的 bypass 规则")
         final_bypass = norm_bp
 
     h1 = cfg["force_http1"]
@@ -1398,16 +1456,18 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
         h1 = False
 
     if no_proxy:
-        return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False), "disabled"
+        return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False, direct=True), "disabled"
 
     if proxy:
         norm = normalize_proxy_url(proxy)
         if not norm:
-            raise ProxyError(f"无效的代理地址:{proxy}")
+            raise ProxyError("无效的代理地址")
         return build_proxy_spec(norm, bypass=final_bypass, force_http1=h1, enabled=True), "cli"
 
     force_auto = bool(auto)
     target_url = verify_url or cfg.get("verify_url") or DEFAULT_VERIFY_URL
+    if valid_https_verify_url(target_url) is None:
+        raise ProxyError("验证地址无效,必须是有效的 https:// URL")
 
     if not force_auto and not cfg["enabled"]:
         return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False), "config-disabled"
@@ -1432,7 +1492,7 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
 
 
 # --------------------------------------------------------------------------
-# agy CLI / 桌面端发现、进程控制与 Linux 兼容安装辅助
+# agy CLI / 桌面端发现、进程控制与 Linux 托管集成
 # --------------------------------------------------------------------------
 
 
@@ -1832,14 +1892,26 @@ def xdg_desktop_dir():
     return os.path.join(home, "Desktop")
 
 
+def _desktop_exec_arg(value):
+    """按 Desktop Entry Exec 语法引用单个参数(不使用 shell quoting)。"""
+    text = os.path.abspath(value) if os.path.isabs(value) else str(value)
+    if any(ord(char) < 0x20 or ord(char) == 0x7f for char in text):
+        raise ValueError("桌面 Exec 参数包含控制字符")
+    escaped = (text.replace("\\", "\\\\")
+               .replace('"', '\\"')
+               .replace("`", "\\`")
+               .replace("$", "\\$")
+               .replace("%", "%%"))
+    return '"' + escaped + '"'
+
+
 def build_desktop_entry_content(*, script_path, icon="antigravity", debug_port=False, desktop_bin=""):
     """生成受托管标记保护的 Linux .desktop 直启文件内容。"""
-    py_cmd = "/usr/bin/env python3"
-    cmd_parts = [py_cmd, shlex.quote(os.path.abspath(script_path)), "proxy", "desktop"]
+    cmd_parts = ["/usr/bin/env", "python3", _desktop_exec_arg(script_path), "proxy", "desktop"]
     if debug_port:
         cmd_parts.append("--debug-port")
     if desktop_bin:
-        cmd_parts.extend(["--app", shlex.quote(os.path.abspath(desktop_bin))])
+        cmd_parts.extend(["--app", _desktop_exec_arg(desktop_bin)])
     cmd_parts.extend(["--", "%U"])
     return "\n".join([
         "[Desktop Entry]",
@@ -1871,7 +1943,7 @@ def is_managed_desktop_file(path):
 
 
 def build_agy_wrapper_script(script_path, real_bin):
-    """生成 agy CLI 无感代理包装器脚本（指向根 hakimi-linux.py proxy agy）。"""
+    """生成 agy CLI 无感代理包装器脚本（指向主入口 unlock-region.py proxy agy）。"""
     return "\n".join([
         "#!/bin/sh",
         WRAPPER_MARKER,

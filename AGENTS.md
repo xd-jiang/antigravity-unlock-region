@@ -1,68 +1,38 @@
-# AGENTS.md — Antigravity 跨平台地区解锁与独立代理
+# AGENTS.md — Antigravity 跨平台 CLI
 
-## 仓库是什么
+## 维护入口与模块
 
-`antigravity-unlock-region` 是一个**纯 Python 3.9+ 标准库**（零 pip、零 Node.js 运行时依赖）的工具：对 Antigravity / agy 的 Go 二进制做地区解锁，并为其注入免 TUN 应用级代理。支持 Linux（含 WSL2）、macOS、Windows，x86-64 与 arm64。
+- `unlock-region.py`：唯一 CLI 入口（`python unlock-region.py`）；处理参数、分发命令、输出结果。无参默认 `up`，不提供旧入口或转发别名。
+- `core/patcher.py`：纯字节计算，负责容器解析和补丁；不访问文件系统、不启动子进程，不写死目标偏移。
+- `core/platform_adapter.py`：平台与目标发现、进程/文件锁、备份与还原、macOS 重签、Linux systemd。
+- `core/proxy.py`：代理发现与探测、环境导出和目标进程启动，生成 Linux 托管代理包装器和 `.desktop` 文件。
+- `tests/`：`unittest` 测试；`tests/fixtures.py` 是合成二进制夹具工厂。CI 见 [.github/workflows/ci.yml](.github/workflows/ci.yml)，用户用法见 [README.md](README.md)。
 
-## 目录结构
-
-```
-hakimi-linux.py        # 三平台统一 CLI 主入口（无参默认傻瓜式 up）
-core/
-  patcher.py           # ELF64/Mach-O/Fat/PE32+ 容器解析 + Go .gopclntab 三代解锁核心 + PE CheckSum
-  platform_adapter.py  # 平台探测、目标发现、进程/文件锁、codesign、SHA-256 备份还原、Linux systemd
-  proxy.py             # 三平台系统代理采集、4 协议端到端探针、H1.1、桌面直启、env 导出
-linux/                 # 原 Linux 路径向后兼容薄转发（委托根入口）
-windows/               # hakimi.bat（无参默认 up）/ agy-proxy.bat 便捷入口
-tests/                 # 纯 unittest 测试（fixtures.py 为字节级合成二进制工厂）
-.github/workflows/ci.yml
-```
+维持 Python 3.9+ 标准库约束，不增加 pip 或 Node.js 运行时依赖。
 
 ## 安全红线（不可妥协）
 
-1. **零提示词篡改**：绝不修改 System Prompt、子代理提示词、工具声明或会话内容。
-2. **零外发请求拦截**：绝不注入 fetch/WebSocket/XHR 等应用层中间人钩子。
-3. **Fail-Closed 补丁**：歧义（ambiguous）、allowedTiers 异常（corrupted_allowed_tiers）、锚点缺失、PE32 等不支持容器、内存重验失败 → 一律拒绝落盘。
-4. **凭据零明文泄露**：代理 URL 的用户名/密码在终端、JSON 报告、Chromium 参数中全链路脱敏（`mask_proxy_url`）；配置落盘 POSIX 0600。
-5. **备份只读守卫**：`.orig` 备份归档只读，禁止修补/覆写；`/Applications/Antigravity.app.orig` 永不触碰。
+1. **零提示词篡改**：不修改 System Prompt、子代理提示词、工具声明或会话内容。
+2. **零外发请求拦截**：不注入 fetch、WebSocket、XHR 等应用层中间人钩子。
+3. **Fail-Closed 补丁**：歧义、`allowedTiers` 异常、锚点缺失、PE32 等不支持的容器或内存重验失败，一律拒绝落盘。
+4. **凭据脱敏**：代理 URL 在终端诊断、JSON 报告、Chromium 参数中用 `mask_proxy_url` 等现有机制脱敏；POSIX 配置文件权限为 `0600`。`proxy env` 的环境赋值不能当诊断日志输出。
+5. **备份只读**：`.orig` 归档禁止修补或覆写；永不触碰 `/Applications/Antigravity.app.orig`。
 
-## 关键设计决策
+## 平台约束
 
-- `core/patcher.py` 是**纯字节计算**：零文件系统、零子进程、零平台耦合；任意 OS 上可分析/修补三平台镜像。
-- 所有分支偏移由 Go `.gopclntab` 自适应定位，**不写死偏移**。
-- 三代策略：历史后向循环 → 1.5.28+ selected-tier 门控 → eligibility-stub 入口短路兜底。
-- macOS 只修补 `.app` **内层** `language_server`，不改外层结构；强制备份 → 新 inode → 保留 Identifier 重签 → verify → 失败回滚。
-- 代理回环 `localhost,127.0.0.1,::1` 永不被 bypass 移除（防御 2.40+ 白屏）。
-- Windows 环境块按大写键去重；`proxy agy` 用 `subprocess.run` 透传退出码（不用 execvpe）。
+- macOS 只处理 `.app` 内层 `language_server`，不改外层结构；先备份，再写入新 inode、保留 Identifier 重签并验证，失败回滚。
+- Windows 的代理环境键按大写去重；`proxy agy` 使用 `subprocess.run` 透传退出码。POSIX 专属调用必须有平台或能力守卫。
+- 桌面代理绕过列表始终保留 `localhost,127.0.0.1,::1`。
+- Linux 新生成的包装器、`.desktop` 与 systemd 单元引用当前 CLI 的绝对路径；不迁移旧产物，不改已有状态路径或托管标识。
 
-## 开发与测试命令
+## 验收
 
-```bash
-# 全量测试（零依赖、离线可跑）
-python3 -m unittest discover -s tests -v
-
-# 单模块
-python3 -m unittest tests.test_patcher -v
-python3 -m unittest tests.test_platform_adapter -v
-python3 -m unittest tests.test_proxy -v
-python3 -m unittest tests.test_cli_e2e -v
-
-# 语法校验
-python3 -m compileall -q hakimi-linux.py core linux tests
-bash -n linux/hakimi-linux.sh linux/agy-proxy.sh
+```text
+python -m compileall -q unlock-region.py core tests
+python -m unittest discover -s tests -v
 ```
 
-## 测试原则
-
-- **测真实实现，极少 mock**：补丁用字节级合成 ELF64/Mach-O/Fat/PE64 镜像；代理在 127.0.0.1 起真实 HTTP CONNECT / TLS-in-TLS / SOCKS5 / SOCKS5H 服务器与自签 HTTPS 目标；CLI 用真实子进程校验退出码与 JSON 契约。
-- 夹具工厂在 `tests/fixtures.py`，逐字节移植自已验证的 Node 夹具；改夹具先改工厂。
-- 任何新容器格式/新策略都必须同时补正向用例与 Fail-Closed 反例。
-
-## 提交前自检
-
-- [ ] 全量 unittest 通过
-- [ ] compileall 通过（三平台）
-- [ ] 无未守卫的 POSIX 专属调用（os.getuid/os.chown/os.kill 等需 hasattr/平台分支包裹）
-- [ ] 新增公共 API 有中文 docstring 与测试
-- [ ] 文档（README/PROXY_GUIDE）与实现同步
-- [ ] 凭据脱敏断言覆盖新输出路径
+- 开发时可单跑 `python -m unittest tests.test_cli_e2e -v` 等受影响模块。最终本地跑全量命令；三平台覆盖以实际 CI 结果为准。
+- CLI 回归用真实子进程校验退出码、JSON 和入口；代理集成使用回环测试服务。不要用真实应用安装或用户配置充当夹具。
+- 修改二进制夹具先改工厂；新容器或策略同时覆盖正向和 Fail-Closed 反例。变更新增公共接口时附中文 docstring 与测试，新输出路径覆盖凭据脱敏断言。
+- 用户可见命令、平台约束或目录变化时同步 README 与此处相关约束。

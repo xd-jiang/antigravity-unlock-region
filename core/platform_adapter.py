@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -202,14 +203,10 @@ def is_backup_path(path):
     """
     if not path:
         return False
-    if os.path.basename(path).endswith(".orig"):
-        return True
     normalized = os.path.abspath(os.path.expanduser(path))
-    for root in OFFICIAL_BACKUP_ROOTS:
-        root_norm = os.path.abspath(root)
-        if normalized == root_norm or normalized.startswith(root_norm + os.sep):
-            return True
-    return False
+    return any(part.casefold().endswith(".orig") for candidate in
+               (normalized, os.path.realpath(normalized))
+               for part in candidate.split(os.sep))
 
 
 def is_official_app_path(path):
@@ -222,14 +219,17 @@ def is_official_app_path(path):
         return False
     expanded = os.path.abspath(os.path.expanduser(path))
     for candidate in (expanded, os.path.realpath(expanded)):
-        root = os.path.abspath(OFFICIAL_APP_ROOT)
-        if candidate == root:
-            return True
-        # 外层主可执行文件
-        if candidate.startswith(root + os.sep) and candidate.endswith(
-            (os.sep + "Contents" + os.sep + "MacOS" + os.sep + "Antigravity",)
-        ):
-            return True
+        parts = candidate.split(os.sep)
+        for index, part in enumerate(parts):
+            if not part.casefold().endswith(".app"):
+                continue
+            inner = parts[index + 1:]
+            inner_lower = [item.casefold() for item in inner]
+            allowed = (len(inner) >= 4
+                       and inner_lower[:2] == ["contents", "resources"]
+                       and inner_lower[-1] in {name.casefold() for name in LANGUAGE_SERVER_NAMES})
+            if not allowed:
+                return True
     return False
 
 
@@ -850,27 +850,35 @@ def _pid_alive(pid):
 # --------------------------------------------------------------------------
 
 
-def atomic_write(path, data, preserve_mode=True):
-    """原子写入文件:同目录临时文件 + fsync + os.replace。
+def _assert_writable_target(path):
+    """校验真实目标路径,拒绝归档、官方应用外层和符号链接。"""
+    if not path:
+        raise AdapterError("目标路径不能为空")
+    expanded = os.path.abspath(os.path.expanduser(path))
+    if os.path.islink(expanded):
+        raise AdapterError("拒绝通过符号链接写入目标")
+    resolved = os.path.realpath(expanded)
+    if (is_backup_path(expanded) or is_backup_path(resolved)
+            or is_official_app_path(expanded) or is_official_app_path(resolved)):
+        raise AdapterError("拒绝写入备份归档或受保护的应用包路径")
+    return expanded
 
-    * 换新 inode,规避 macOS Apple Silicon 的 ``cs_blob`` 内核签名缓存问题;
-    * 保留原文件权限与属主(POSIX);
-    * Windows 下遇到杀毒软件短时锁,做有限退避重试。
-    """
-    directory = os.path.dirname(os.path.abspath(path)) or "."
+
+def _stage_write_file(path, data, preserve_mode=True):
+    """在目标同目录创建已 fsync 的临时文件,但不发布到目标路径。"""
+    target = _assert_writable_target(path)
+    directory = os.path.dirname(target) or "."
     mode = None
+    uid = gid = None
     if preserve_mode:
         try:
-            mode = stat.S_IMODE(os.stat(path).st_mode)
+            info = os.stat(target)
+            mode = stat.S_IMODE(info.st_mode)
+            uid, gid = info.st_uid, info.st_gid
         except OSError:
             mode = None
-    if os.name == "nt" and mode is not None and not (mode & stat.S_IWRITE):
-        try:
-            os.chmod(path, mode | stat.S_IWRITE)
-        except OSError:
-            pass
 
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(path)}.hakimi.", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.hakimi.", dir=directory)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -881,19 +889,66 @@ def atomic_write(path, data, preserve_mode=True):
                 os.chmod(tmp, mode)
             except OSError:
                 pass
-        if _HAS_CHOWN:
+        if _HAS_CHOWN and uid is not None:
             try:
-                os.chown(tmp, os.stat(path).st_uid, os.stat(path).st_gid)
+                os.chown(tmp, uid, gid)
             except (OSError, AttributeError):
                 pass
-        _replace_with_retry(tmp, path)
-        tmp = None
-    finally:
-        if tmp and os.path.exists(tmp):
+        return tmp
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def discard_staged_write(staged_path):
+    """删除尚未发布的临时文件。"""
+    if staged_path and os.path.lexists(staged_path):
+        try:
+            os.unlink(staged_path)
+        except OSError:
+            pass
+
+
+def commit_staged_write(staged_path, path, expected_sha=None):
+    """把已准备好的临时文件原子发布到目标,并在发布前重验目标摘要。"""
+    if not staged_path or not os.path.isfile(staged_path) or os.path.islink(staged_path):
+        raise AdapterError("临时文件不存在或不是常规文件")
+    target = _assert_writable_target(path)
+    mode = None
+    if os.path.exists(target):
+        try:
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+        except OSError:
+            mode = None
+    if expected_sha is not None:
+        if not os.path.exists(target) or sha256_file(target) != expected_sha:
+            raise AdapterError("目标在操作期间被更新或改动,拒绝替换")
+
+    changed_mode = os.name == "nt" and mode is not None and not (mode & stat.S_IWRITE)
+    if changed_mode:
+        os.chmod(target, mode | stat.S_IWRITE)
+    try:
+        _replace_with_retry(staged_path, target)
+    except Exception:
+        if changed_mode:
             try:
-                os.unlink(tmp)
+                os.chmod(target, mode)
             except OSError:
                 pass
+        raise
+
+
+def atomic_write(path, data, preserve_mode=True, expected_sha=None):
+    """原子写入文件:先 fsync 同目录临时文件,再重验并 ``os.replace``。"""
+    staged = _stage_write_file(path, data, preserve_mode=preserve_mode)
+    try:
+        commit_staged_write(staged, path, expected_sha=expected_sha)
+        staged = None
+    finally:
+        discard_staged_write(staged)
 
 
 def _replace_with_retry(tmp, path):
@@ -974,7 +1029,7 @@ def resign_macho(path, identifier=None, sign_identity=None):
 def needs_codesign(container_format, platform=None):
     """判断目标是否需要走 macOS 重签流程。"""
     plat = platform or detect_platform()
-    return plat.os_name == "darwin" and container_format == "Mach-O"
+    return plat.os_name == "darwin" and container_format in ("Mach-O", "MultiArch")
 
 
 # --------------------------------------------------------------------------
@@ -982,7 +1037,7 @@ def needs_codesign(container_format, platform=None):
 # --------------------------------------------------------------------------
 
 
-def load_manifest():
+def load_manifest(strict=False):
     """读取备份清单;损坏时返回空清单(不抛异常)。"""
     path = manifest_path()
     if not os.path.exists(path):
@@ -990,28 +1045,62 @@ def load_manifest():
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
+        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict) or not all(isinstance(entry, dict) for entry in data["entries"].values()):
             raise ValueError("bad manifest shape")
         return data
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise AdapterError("备份清单不可读或损坏，拒绝修改目标") from exc
         return {"version": 1, "entries": {}}
 
 
-def save_manifest(manifest):
-    """原子写入备份清单。"""
+@contextmanager
+def manifest_lock():
+    """串行化本工具的写盘和还原操作；进程退出时由系统释放。"""
     os.makedirs(backup_dir(), exist_ok=True)
-    tmp = manifest_path() + f".tmp.{os.getpid()}"
+    path = os.path.join(backup_dir(), ".manifest.lock")
+    with open(path, "a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise AdapterError("另一进程正在使用备份清单") from exc
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                raise AdapterError("另一进程正在使用备份清单") from exc
+        yield
+
+
+def save_manifest(manifest):
+    """持久化并原子替换清单；失败时不继续写目标。"""
+    os.makedirs(backup_dir(), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".manifest.", dir=backup_dir())
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh, ensure_ascii=False, indent=2, sort_keys=True)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, manifest_path())
+        _sync_directory(backup_dir())
     finally:
         if os.path.exists(tmp):
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+            os.unlink(tmp)
+
+
+def _sync_directory(path):
+    if sys.platform != "linux":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def sha256_file(path):
@@ -1028,35 +1117,42 @@ def make_backup(real_path, original_sha=None):
 
     备份文件名形如 ``<basename>.<sha12>.orig``。
     """
+    real_path = _assert_writable_target(real_path)
     os.makedirs(backup_dir(), exist_ok=True)
     if original_sha is None:
         original_sha = sha256_file(real_path)
     dest = os.path.join(backup_dir(), f"{os.path.basename(real_path)}.{original_sha[:12]}.orig")
-    if os.path.exists(dest):
-        if sha256_file(dest) == original_sha:
-            _make_backup_readonly(dest)
-            return dest
-        raise AdapterError(f"备份文件已存在但内容不匹配: {dest}")
-    shutil.copy2(real_path, dest)
-    if sha256_file(dest) != original_sha:
-        raise AdapterError(f"备份校验失败: {dest}")
-    _make_backup_readonly(dest)
+    if os.path.lexists(dest):
+        if os.path.islink(dest) or not os.path.isfile(dest) or sha256_file(dest) != original_sha:
+            raise AdapterError(f"备份文件已存在但内容不匹配或不是常规文件: {dest}")
+        _make_backup_readonly(dest)
+        return dest
+    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as out, open(real_path, "rb") as source:
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if sha256_file(dest) != original_sha:
+            raise AdapterError(f"备份校验失败: {dest}")
+        _make_backup_readonly(dest)
+        _sync_directory(backup_dir())
+    except BaseException:
+        if os.name == "nt":
+            os.chmod(dest, stat.S_IREAD | stat.S_IWRITE)
+        os.unlink(dest)
+        raise
     return dest
 
 
 def _make_backup_readonly(path):
-    """把备份归档标记为只读 —— 备份永远只读。"""
-    if os.name == "nt":
-        return
-    try:
-        current = stat.S_IMODE(os.stat(path).st_mode)
-        os.chmod(path, current & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
-    except OSError:
-        pass
+    """把备份归档标记为只读。"""
+    current = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, current & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
 
 
-def record_backup_entry(manifest, real_path, original_sha, patched_sha, meta=None):
-    """把一次补丁写入备份清单。"""
+def record_backup_entry(manifest, real_path, original_sha, patched_sha, meta=None, save=True):
+    """把一次补丁写入备份清单; ``save=False`` 用于事务预登记。"""
     key = norm_path(real_path)
     entry = {
         "backup": make_backup(real_path, original_sha),
@@ -1066,7 +1162,8 @@ def record_backup_entry(manifest, real_path, original_sha, patched_sha, meta=Non
     }
     entry.update(meta or {})
     manifest.setdefault("entries", {})[key] = entry
-    save_manifest(manifest)
+    if save:
+        save_manifest(manifest)
     return entry
 
 
@@ -1080,19 +1177,27 @@ def restore_from_backup(real_path, manifest, force=False):
 
     成功时返回 ``{"status": ..., "backup": ..., "original_sha256": ...}``。
     """
-    key = norm_path(real_path)
+    requested_path = os.path.abspath(os.path.expanduser(real_path))
+    key = norm_path(requested_path)
     entry = (manifest.get("entries") or {}).get(key)
     if not entry:
         raise AdapterError("没有备份记录")
+    if (os.path.islink(requested_path) or is_backup_path(requested_path)
+            or is_official_app_path(requested_path)):
+        raise AdapterError("拒绝还原到备份归档或受保护的应用包路径")
+    resolved_path = os.path.realpath(requested_path)
+    if is_backup_path(resolved_path) or is_official_app_path(resolved_path):
+        raise AdapterError("拒绝还原到备份归档或受保护的应用包路径")
     backup = entry.get("backup")
-    if not backup or not os.path.exists(backup):
+    if not isinstance(backup, str) or os.path.islink(backup) or not os.path.isfile(backup):
         raise AdapterError("备份文件不存在")
-    if not os.path.exists(real_path):
+    if not os.path.exists(requested_path):
         raise AdapterError("目标文件不存在")
 
+    real_path = requested_path
     current_sha = sha256_file(real_path)
     expected = entry.get("patched_sha256")
-    if current_sha != expected and not force:
+    if current_sha not in (expected, entry.get("original_sha256")) and not force:
         raise AdapterError("目标已被更新或改动,未还原(可加 --force)")
 
     with open(backup, "rb") as fh:
@@ -1100,7 +1205,8 @@ def restore_from_backup(real_path, manifest, force=False):
     if hashlib.sha256(original).hexdigest() != entry.get("original_sha256"):
         raise AdapterError("备份校验失败")
 
-    atomic_write(real_path, original)
+    if current_sha != entry.get("original_sha256"):
+        atomic_write(real_path, original, expected_sha=current_sha)
     return {
         "status": "unpatched",
         "backup": backup,
@@ -1137,6 +1243,12 @@ def systemctl(*argv):
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(["systemctl"], 127, "", str(exc))
+
+
+def _checked_systemctl(*argv):
+    result = systemctl(*argv)
+    if result.returncode != 0:
+        raise AdapterError(f"systemctl {argv[0]} 失败（退出码 {result.returncode}）；请检查 systemd 用户会话")
 
 
 def escape_systemd_exec_arg(value):
@@ -1181,8 +1293,8 @@ WantedBy=timers.target
         fh.write(service_body)
     with open(timer, "w", encoding="utf-8") as fh:
         fh.write(timer_body)
-    systemctl("daemon-reload")
-    systemctl("enable", "--now", f"{SERVICE_NAME}.timer")
+    _checked_systemctl("daemon-reload")
+    _checked_systemctl("enable", "--now", f"{SERVICE_NAME}.timer")
     return service, timer
 
 
@@ -1191,14 +1303,11 @@ def uninstall_timer():
     if detect_platform().os_name != "linux":
         raise AdapterError("定时任务仅支持 Linux;其它平台请直接重新运行主程序完成解锁")
     service, timer = service_paths()
-    systemctl("disable", "--now", f"{SERVICE_NAME}.timer")
+    _checked_systemctl("disable", "--now", f"{SERVICE_NAME}.timer")
     for path in (service, timer):
         if os.path.exists(path):
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-    systemctl("daemon-reload")
+            os.unlink(path)
+    _checked_systemctl("daemon-reload")
     return service, timer
 
 
