@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-import fnmatch
+import glob as glob_module
 import hashlib
 import json
 import os
@@ -180,9 +180,15 @@ def _run_patch_targets_locked(args, quiet=True):
     if not targets:
         return [], 0, 3
 
-    manifest = platform_adapter.load_manifest(strict=True)
+    # 预览不读也不创建清单；损坏清单不应阻断纯计算的 dry-run。
+    manifest = (
+        {"version": 1, "entries": {}}
+        if getattr(args, "dry_run", False)
+        else platform_adapter.load_manifest(strict=True)
+    )
     results = []
     failed = 0
+    manifest_state_uncertain = False
 
     for entry in targets:
         path = entry["path"]
@@ -277,6 +283,10 @@ def _run_patch_targets_locked(args, quiet=True):
         pending_entry = None
         retain_recovery_record = False
         try:
+            # 先从当前原始字节创建并验证只读归档，再生成临时 inode。
+            # 即使其后的签名或校验失败，目标仍未被触碰。
+            platform_adapter.make_backup(real, original_sha)
+
             # 所有校验与 macOS 重签都在临时 inode 完成，未验证的字节绝不发布。
             staged = platform_adapter._stage_write_file(real, bytes(buf))
             if needs_sign:
@@ -297,16 +307,26 @@ def _run_patch_targets_locked(args, quiet=True):
                 patched_sha,
                 meta={"format": final_analysis.get("format"),
                       "arch": final_analysis.get("arch"),
-                      "kind": entry.get("kind"),
-                      "state": "pending"},
+                      "kind": entry.get("kind")},
                 save=False,
             )
             try:
                 # 先持久化可恢复记录，再发布目标文件。
                 platform_adapter.save_manifest(manifest)
-            except (OSError, platform_adapter.AdapterError):
+            except (OSError, platform_adapter.AdapterError) as save_exc:
                 _restore_manifest_entry(manifest, manifest_key, previous_entry)
-                raise
+                # save_manifest 原子替换后仍可能因目录 fsync 报错；尽力把旧记录
+                # 写回，确保预登记失败不会悄悄覆盖已有恢复记录。
+                try:
+                    platform_adapter.save_manifest(manifest)
+                except (OSError, platform_adapter.AdapterError):
+                    # 不清楚第一次原子替换是否已生效；保留新记录并停止后续清单写入。
+                    _restore_manifest_entry(manifest, manifest_key, pending_entry)
+                    retain_recovery_record = True
+                    manifest_state_uncertain = True
+                raise platform_adapter.AdapterError(
+                    f"保存备份清单失败，目标未发布: {save_exc}"
+                ) from save_exc
 
             try:
                 platform_adapter.commit_staged_write(staged, real, expected_sha=original_sha)
@@ -315,9 +335,14 @@ def _run_patch_targets_locked(args, quiet=True):
                 # os.replace 通常是全有或全无；即使异常后已替换，也尽力恢复原字节。
                 rolled_back = False
                 try:
-                    if os.path.exists(real) and platform_adapter.sha256_file(real) != original_sha:
-                        platform_adapter.atomic_write(real, data, expected_sha=platform_adapter.sha256_file(real))
-                    rolled_back = os.path.exists(real) and platform_adapter.sha256_file(real) == original_sha
+                    current_after = platform_adapter.sha256_file(real) if os.path.exists(real) else None
+                    # 只有确认目标已经换成了本次 staged 内容,才允许回滚。
+                    # 若摘要既不是原始字节也不是本次补丁,说明外部更新发生了,
+                    # 不能为了“回滚”再覆盖外部的新版本。
+                    if current_after == patched_sha:
+                        platform_adapter.atomic_write(real, data, expected_sha=patched_sha)
+                        current_after = platform_adapter.sha256_file(real)
+                    rolled_back = current_after == original_sha
                 except (OSError, platform_adapter.AdapterError):
                     rolled_back = False
                 if rolled_back:
@@ -325,26 +350,17 @@ def _run_patch_targets_locked(args, quiet=True):
                     try:
                         platform_adapter.save_manifest(manifest)
                     except (OSError, platform_adapter.AdapterError):
-                        pass
+                        # 回滚文件成功但旧清单写回失败时,新记录仍可用于校验/恢复。
+                        _restore_manifest_entry(manifest, manifest_key, pending_entry)
+                        retain_recovery_record = True
+                        manifest_state_uncertain = True
                 else:
                     # 目标状态不确定时,不能让后续清单保存覆盖掉磁盘上的恢复记录。
                     retain_recovery_record = True
                 raise platform_adapter.AdapterError(f"发布补丁失败: {commit_exc}") from commit_exc
 
-            pending_entry["state"] = "committed"
-            try:
-                platform_adapter.save_manifest(manifest)
-            except (OSError, platform_adapter.AdapterError) as exc:
-                # 磁盘上仍保留 pre-commit 的 pending 记录,其中 patched_sha 已是最终字节摘要。
-                failed += 1
-                results.append({"path": path, "ok": False, "status": "manifest_pending",
-                                "error": f"目标已写入，但备份清单未完成提交: {exc}",
-                                "backup": pending_entry.get("backup"),
-                                "before_sha256": original_sha, "after_sha256": patched_sha})
-                if not quiet:
-                    print(f"[failed]  {path}  目标已写入，但备份清单未完成提交: {exc}", file=sys.stderr)
-                continue
-
+            # 清单在发布前已持久化包含最终 patched_sha256 的恢复记录；
+            # 不再二次写清单，避免目标写入成功后因元数据提交失败形成失配。
             results.append({"path": path, "ok": True, "status": "patched", "changed": True,
                             "backup": pending_entry["backup"], "before_sha256": original_sha,
                             "after_sha256": patched_sha, "format": final_analysis.get("format"),
@@ -358,6 +374,8 @@ def _run_patch_targets_locked(args, quiet=True):
             results.append({"path": path, "ok": False, "status": "write_failed", "error": str(exc)})
             if not quiet:
                 print(f"[failed]  {path}  {exc}", file=sys.stderr)
+            if manifest_state_uncertain:
+                break
         finally:
             platform_adapter.discard_staged_write(staged)
 
@@ -414,22 +432,23 @@ def _restore_target_scope(entries, args):
     if not has_filters:
         return sorted(entries.items())
 
+    positive_filters = bool(binaries or patterns)
     wanted_exact = {
         platform_adapter.norm_path(p)
         for p in binaries
         if p
     }
     normalized_patterns = [os.path.abspath(os.path.expanduser(p)) for p in patterns if p]
+    glob_matches = {
+        platform_adapter.norm_path(path)
+        for pattern in normalized_patterns
+        for path in glob_module.glob(pattern, recursive=True)
+    }
     selected = []
     for real, meta in entries.items():
         key = platform_adapter.norm_path(real)
-        matched = key in wanted_exact
-        if not matched and normalized_patterns:
-            matched = any(
-                fnmatch.fnmatchcase(key, pattern)
-                or fnmatch.fnmatchcase(os.path.abspath(real), pattern)
-                for pattern in normalized_patterns
-            )
+        # 正向过滤器取并集；仅指定排除项时,默认候选是全部清单。
+        matched = (not positive_filters or key in wanted_exact or key in glob_matches)
         if matched and not is_excluded(real, meta):
             selected.append((real, meta))
     selected.sort(key=lambda item: item[0])
@@ -533,28 +552,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     manifest = {"version": 1, "entries": {}}
 
     try:
-        with platform_adapter.manifest_lock():
-            manifest = platform_adapter.load_manifest(strict=True)
-            for real, meta in manifest.get("entries", {}).items():
-                if not isinstance(meta, dict):
+        # manifest.json 通过原子替换发布；doctor 只读,不应为了诊断创建锁文件。
+        manifest = platform_adapter.load_manifest(strict=True)
+        scoped_entries = _restore_target_scope(manifest.get("entries", {}), args)
+        for real, meta in scoped_entries:
+            if not isinstance(meta, dict):
+                backup_ok = False
+                backup_issues.append(f"{real}: 备份清单条目格式错误")
+                continue
+            bp = meta.get("backup")
+            if (not isinstance(bp, str) or os.path.islink(bp)
+                    or not os.path.isfile(bp)):
+                backup_ok = False
+                backup_issues.append(f"{real}: 备份文件不存在或不是常规文件 ({bp})")
+                continue
+            expected = meta.get("original_sha256")
+            try:
+                actual = platform_adapter.sha256_file(bp)
+                if actual != expected:
                     backup_ok = False
-                    backup_issues.append(f"{real}: 备份清单条目格式错误")
-                    continue
-                bp = meta.get("backup")
-                if (not isinstance(bp, str) or os.path.islink(bp)
-                        or not os.path.isfile(bp)):
-                    backup_ok = False
-                    backup_issues.append(f"{real}: 备份文件不存在或不是常规文件 ({bp})")
-                    continue
-                expected = meta.get("original_sha256")
-                try:
-                    actual = platform_adapter.sha256_file(bp)
-                    if actual != expected:
-                        backup_ok = False
-                        backup_issues.append(f"{real}: 备份 SHA-256 不匹配")
-                except OSError as exc:
-                    backup_ok = False
-                    backup_issues.append(f"{real}: 备份不可读 ({exc})")
+                    backup_issues.append(f"{real}: 备份 SHA-256 不匹配")
+            except OSError as exc:
+                backup_ok = False
+                backup_issues.append(f"{real}: 备份不可读 ({exc})")
     except (OSError, platform_adapter.AdapterError) as exc:
         manifest_error = str(exc)
         backup_ok = False
@@ -613,7 +633,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     # ── 阶段 2：代理探测与配置 ──────────────────────────────────────────
     proxy_enabled = not getattr(args, "no_proxy", False)
-    spec = None
+    spec = proxy_mod.build_proxy_spec("", enabled=False, direct=True) if not proxy_enabled else None
     proxy_source = "none"
     direct_ok = False
     if proxy_enabled:
@@ -884,6 +904,11 @@ def _proxy_test(args: argparse.Namespace) -> int:
 
 
 def _proxy_config(args: argparse.Namespace) -> int:
+    def invalid(message):
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _data: print(message, file=sys.stderr))
+        return 2
+
     if getattr(args, "clear", False):
         path = proxy_mod.config_path()
         if os.path.exists(path):
@@ -907,8 +932,7 @@ def _proxy_config(args: argparse.Namespace) -> int:
         else:
             norm = proxy_mod.normalize_proxy_url(raw_url)
             if not norm:
-                print("无效的代理地址", file=sys.stderr)
-                return 2
+                return invalid("无效的代理地址")
             cfg["url"] = norm
             cfg["enabled"] = True
             changed = True
@@ -916,16 +940,14 @@ def _proxy_config(args: argparse.Namespace) -> int:
     if getattr(args, "bypass", None) is not None:
         norm_bp = proxy_mod.normalize_proxy_bypass(args.bypass)
         if not norm_bp:
-            print("无效的 bypass 规则", file=sys.stderr)
-            return 2
+            return invalid("无效的 bypass 规则")
         cfg["bypass"] = norm_bp
         changed = True
 
     if getattr(args, "verify_url", None) is not None:
         vurl = str(args.verify_url).strip()
         if proxy_mod.valid_https_verify_url(vurl) is None:
-            print("验证地址必须是有效的 https:// URL", file=sys.stderr)
-            return 2
+            return invalid("验证地址必须是有效的 https:// URL")
         cfg["verify_url"] = vurl
         changed = True
 
@@ -979,10 +1001,17 @@ def _proxy_env(args: argparse.Namespace) -> int:
     try:
         spec, _ = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
-        print(_proxy_error_text(exc), file=sys.stderr)
+        message = _proxy_error_text(exc)
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _data: print(message, file=sys.stderr))
         return 2
+    if spec.get("direct"):
+        print(proxy_mod.render_env_exports(spec, shell))
+        return 0
     if not spec.get("enabled"):
-        print("# 未启用或未检测到可用代理", file=sys.stderr)
+        message = "未启用或未检测到可用代理"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _data: print(f"# {message}", file=sys.stderr))
         return 1
     output = proxy_mod.render_env_exports(spec, shell)
     print(output)
@@ -1101,21 +1130,28 @@ def _linux_install_desktop(args):
     script_path = os.path.abspath(__file__)
     desktop_bin = proxy_mod.discover_desktop_binary(getattr(args, "app", None)) or ""
     if getattr(args, "app", None) and not desktop_bin:
-        print(f"找不到可执行的 Antigravity 桌面程序：{args.app}", file=sys.stderr)
+        message = f"找不到可执行的 Antigravity 桌面程序：{args.app}"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _data: print(message, file=sys.stderr))
         return 1
 
     icon = getattr(args, "icon", None) or proxy_mod.discover_desktop_icon(desktop_bin)
     debug_arg = getattr(args, "debug_port", None)
     use_debug_port = cfg.get("debug_port", False) if debug_arg is None else bool(debug_arg)
-    content = proxy_mod.build_desktop_entry_content(
-        script_path=script_path,
-        icon=icon,
-        debug_port=use_debug_port,
-        desktop_bin=getattr(args, "app", None) or "",
-    )
+    try:
+        content = proxy_mod.build_desktop_entry_content(
+            script_path=script_path,
+            icon=icon,
+            debug_port=use_debug_port,
+            desktop_bin=desktop_bin,
+        )
+    except ValueError as exc:
+        message = f"桌面入口参数无效: {exc}"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _data: print(message, file=sys.stderr))
+        return 2
 
     apps_dir = proxy_mod.xdg_applications_dir()
-    os.makedirs(apps_dir, exist_ok=True)
     app_entry = os.path.join(apps_dir, proxy_mod.DESKTOP_ENTRY_NAME)
     destinations = [(app_entry, 0o644)]
     if getattr(args, "desktop_shortcut", False):
@@ -1304,26 +1340,52 @@ def cmd_install_timer(args: argparse.Namespace) -> int:
 
 
 def cmd_timer_status(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
     if sys.platform != "linux":
-        print("timer-status 仅适用于 Linux。")
+        message = "timer-status 仅适用于 Linux。"
+        _emit({"ok": True, "supported": False, "message": message}, as_json,
+              lambda _data: print(message))
         return 0
-    result = platform_adapter.timer_status()
-    if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-    else:
-        print(result.get("output", "（无定时器信息）"))
-    return 0
+    try:
+        result = platform_adapter.timer_status()
+    except (OSError, platform_adapter.AdapterError) as exc:
+        message = f"查询定时器状态失败: {exc}"
+        _emit({"ok": False, "supported": True, "error": message}, as_json,
+              lambda _data: print(message, file=sys.stderr))
+        return 1
+
+    # systemctl is-active 的 3/4 分别表示 inactive/unknown,属于正常状态查询。
+    result["ok"] = result.get("systemctl_exit_code") in (0, 3, 4)
+    result["supported"] = True
+    if not result["ok"]:
+        result["error"] = (
+            f"systemctl is-active 失败（退出码 {result.get('systemctl_exit_code')}）"
+        )
+    _emit(
+        result, as_json,
+        lambda data: print(
+            f"systemd timer: {'active' if data.get('active') == 'active' else 'inactive'}"
+            if data.get("installed") else "systemd timer: 未安装"
+        ),
+    )
+    return 0 if result["ok"] else 1
 
 
 def cmd_uninstall_timer(args: argparse.Namespace) -> int:
+    as_json = bool(getattr(args, "json", False))
     if sys.platform != "linux":
-        print("uninstall-timer 仅适用于 Linux。")
+        message = "uninstall-timer 仅适用于 Linux。"
+        _emit({"ok": True, "supported": False, "message": message}, as_json,
+              lambda _data: print(message))
         return 0
     try:
-        platform_adapter.uninstall_timer()
-        print("[ok] systemd 用户定时器已卸载。")
-    except Exception as exc:
-        print(f"卸载定时器失败: {exc}", file=sys.stderr)
+        service, timer = platform_adapter.uninstall_timer()
+        _emit({"ok": True, "supported": True, "service": service, "timer": timer}, as_json,
+              lambda _data: print("[ok] systemd 用户定时器已卸载。"))
+    except (OSError, platform_adapter.AdapterError) as exc:
+        message = f"卸载定时器失败: {exc}"
+        _emit({"ok": False, "supported": True, "error": message}, as_json,
+              lambda _data: print(message, file=sys.stderr))
         return 1
     return 0
 

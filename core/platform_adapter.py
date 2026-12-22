@@ -1045,8 +1045,23 @@ def load_manifest(strict=False):
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        if not isinstance(data, dict) or not isinstance(data.get("entries"), dict) or not all(isinstance(entry, dict) for entry in data["entries"].values()):
+        if (not isinstance(data, dict) or not isinstance(data.get("entries"), dict)
+                or not all(isinstance(entry, dict) for entry in data["entries"].values())):
             raise ValueError("bad manifest shape")
+        if strict:
+            if type(data.get("version")) is not int or data.get("version") != 1:
+                raise ValueError("bad manifest version")
+            for key, entry in data["entries"].items():
+                backup = entry.get("backup")
+                original_sha = entry.get("original_sha256")
+                patched_sha = entry.get("patched_sha256")
+                if (not isinstance(key, str) or not key or norm_path(key) != key
+                        or not isinstance(backup, str) or not os.path.isabs(backup)
+                        or not isinstance(original_sha, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", original_sha)
+                        or not isinstance(patched_sha, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", patched_sha)):
+                    raise ValueError("bad manifest entry")
         return data
     except (OSError, ValueError) as exc:
         if strict:
@@ -1322,4 +1337,5 @@ def timer_status():
         "service": service,
         "timer": timer,
         "active": (result.stdout or "").strip(),
+        "systemctl_exit_code": result.returncode,
     }

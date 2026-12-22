@@ -73,6 +73,8 @@ python unlock-region.py proxy desktop --dry-run
 # Bash / Zsh
 eval "$(python unlock-region.py proxy env)"
 eval "$(python unlock-region.py proxy env --unset)"
+# 显式直连会清除当前 shell 中代理变量及本工具注入的 HTTP/1.1 标记
+eval "$(python unlock-region.py proxy env --no-proxy)"
 
 # Fish
 python unlock-region.py proxy env --shell fish | source
@@ -88,7 +90,7 @@ PowerShell 和 CMD 可分别用 `python unlock-region.py proxy env --shell power
 | :--- | :--- | :--- |
 | `agy` 代理包装器 | `python unlock-region.py proxy install-wrapper` | `python unlock-region.py proxy uninstall-wrapper` |
 | `.desktop` 启动器 | `python unlock-region.py proxy install-desktop` | `python unlock-region.py proxy uninstall-desktop` |
-| systemd 用户定时器 | `python unlock-region.py install-timer` / `python unlock-region.py timer-status` | `python unlock-region.py uninstall-timer` |
+| systemd 用户定时器 | `python unlock-region.py install-timer` / `python unlock-region.py timer-status --json` | `python unlock-region.py uninstall-timer` |
 
 新生成的托管文件指向 `unlock-region.py` 的绝对路径；定时器需要可用的 systemd 用户会话。
 

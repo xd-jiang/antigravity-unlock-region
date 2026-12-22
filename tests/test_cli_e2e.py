@@ -122,6 +122,7 @@ class ExitCodeTests(unittest.TestCase):
         data = json.loads(out)
         self.assertIn("ok", data)
         self.assertIn("platform", data)
+        self.assertFalse((Path(self._tmpdir) / "backups" / ".manifest.lock").exists())
 
     def test_proxy_status_json_and_exit_code(self):
         for flags, expected_rc in ((["--no-proxy"], 1), (["--proxy", "http://127.0.0.1:7897"], 0)):
@@ -270,6 +271,39 @@ class ProxyCommandTests(unittest.TestCase):
         self.assertTrue(data["ok"])
         self.assertIn("file:///tmp/a", data["args"])
 
+    def test_proxy_env_direct_mode_exports_unsets(self):
+        rc, out, err = _run(
+            ["proxy", "env", "--no-proxy", "--shell", "sh"], env=self._env,
+        )
+        self.assertEqual(rc, 0, err + out)
+        self.assertIn("unset HTTP_PROXY", out)
+        self.assertIn("HAKIMI_PROXY_SPEC", out)
+
+    def test_proxy_env_validation_error_is_json_and_redacted(self):
+        rc, out, err = _run(
+            ["proxy", "env", "--proxy", "http://alice:secret@host:notaport", "--json"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 2, err + out)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertNotIn("secret", out + err)
+
+    def test_config_validation_errors_are_json_and_redacted(self):
+        cases = [
+            (["--proxy", "http://alice:secret@host:notaport"], "无效的代理地址"),
+            (["--bypass", "bad\nrule"], "无效的 bypass 规则"),
+            (["--verify-url", "https://user:secret@example.test/"],
+             "验证地址必须是有效的 https:// URL"),
+        ]
+        for args, expected in cases:
+            with self.subTest(args=args):
+                rc, out, err = _run(["proxy", "config", *args, "--json"], env=self._env)
+                self.assertEqual(rc, 2, err + out)
+                report = json.loads(out)
+                self.assertFalse(report["ok"])
+                self.assertEqual(report["error"], expected)
+                self.assertNotIn("secret", out + err)
+
     def test_config_roundtrip(self):
         cfg_file = Path(self._env["HAKIMI_PROXY_CONFIG"])
         rc, out, err = _run(
@@ -295,10 +329,61 @@ class LinuxIntegrationTests(unittest.TestCase):
     def setUp(self):
         self._tmpdir, self._env = _tmp_state()
         self._env.update(PATH=self._tmpdir, XDG_CONFIG_HOME=self._tmpdir, XDG_DATA_HOME=self._tmpdir)
+        systemctl = Path(self._tmpdir) / "systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        systemctl.chmod(0o755)
 
     def tearDown(self):
         import shutil
         shutil.rmtree(self._tmpdir, ignore_errors=True)
+
+    def test_desktop_install_rejects_nonmanaged_shortcut_without_partial_write(self):
+        desktop = Path(self._tmpdir) / "Desktop"
+        desktop.mkdir()
+        shortcut = desktop / "Antigravity (Proxy).desktop"
+        shortcut.write_text("user-owned shortcut\n", encoding="utf-8")
+        rc, out, err = _run(
+            ["proxy", "install-desktop", "--desktop-shortcut", "--json"], env=self._env,
+        )
+        self.assertEqual(rc, 1, err + out)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertEqual(shortcut.read_text(encoding="utf-8"), "user-owned shortcut\n")
+        app_dir = Path(self._env["XDG_DATA_HOME"]) / "applications"
+        app_entry = app_dir / "antigravity-proxy.desktop"
+        self.assertFalse(app_entry.exists())
+        self.assertFalse(app_dir.exists())
+
+    def test_desktop_install_quotes_paths_with_spaces_and_rejects_icon_injection(self):
+        spaced_data = Path(self._tmpdir) / "data with spaces"
+        app_dir = Path(self._tmpdir) / "Program Files"
+        app_dir.mkdir()
+        app = app_dir / "Antigravity"
+        app.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        app.chmod(0o755)
+        env = {**self._env, "XDG_DATA_HOME": str(spaced_data)}
+        rc, out, err = _run(
+            ["proxy", "install-desktop", "--app", str(app), "--json"], env=env,
+        )
+        self.assertEqual(rc, 0, err + out)
+        entry = spaced_data / "applications" / "antigravity-proxy.desktop"
+        content = entry.read_text(encoding="utf-8")
+        self.assertIn(f'"{ENTRY}"', content)
+        self.assertIn(f'--app "{app}"', content)
+
+        second = _tmp_state()
+        try:
+            bad_env = {**second[1], "XDG_CONFIG_HOME": str(Path(second[0]) / "config with spaces"),
+                       "XDG_DATA_HOME": str(Path(second[0]) / "data with spaces")}
+            rc, out, err = _run(
+                ["proxy", "install-desktop", "--icon", "safe\nExec=Injected", "--json"],
+                env=bad_env,
+            )
+            self.assertEqual(rc, 2, err + out)
+            self.assertFalse(json.loads(out)["ok"])
+            self.assertFalse((Path(bad_env["XDG_DATA_HOME"]) / "applications" /
+                              "antigravity-proxy.desktop").exists())
+        finally:
+            shutil.rmtree(second[0], ignore_errors=True)
 
     def test_install_and_uninstall_wrapper_roundtrip(self):
         bin_dir = Path(self._tmpdir) / "bin"
@@ -350,6 +435,28 @@ class LinuxIntegrationTests(unittest.TestCase):
         self.assertEqual(args[2:], [str(ENTRY).replace("%", "%%"), "patch", "--quiet"])
         timer = (systemd / "hakimi-linux.timer").read_text(encoding="utf-8").splitlines()
         self.assertIn("OnUnitActiveSec=23min", timer)
+
+    def test_timer_status_and_uninstall_report_systemctl_failures_as_json(self):
+        systemctl = Path(self._tmpdir) / "systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 8\n", encoding="utf-8")
+        systemctl.chmod(0o755)
+        for command in ("timer-status", "uninstall-timer"):
+            with self.subTest(command=command):
+                rc, out, err = _run([command, "--json"], env=self._env)
+                self.assertEqual(rc, 1, err + out)
+                report = json.loads(out)
+                self.assertFalse(report["ok"])
+                self.assertIn("退出码 8", report["error"])
+
+    def test_install_timer_reports_systemctl_failure_as_json(self):
+        systemctl = Path(self._tmpdir) / "systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        systemctl.chmod(0o755)
+        rc, out, err = _run(["install-timer", "--json"], env=self._env)
+        self.assertEqual(rc, 1, err)
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        self.assertIn("退出码 7", report["error"])
 
 
 class UpDryRunPatchLifecycleTest(unittest.TestCase):
@@ -403,6 +510,20 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
         self.assertEqual(hub.read_bytes(), patched)
         self.assertEqual(desktop.read_bytes(), patched)
 
+    def test_restore_combines_positive_filters_before_exclusions(self):
+        original, agy, hub, desktop = self._patch_group()
+        patched = agy.read_bytes()
+        rc, out, err = _run(
+            ["restore", "--json", "--binary", str(agy), "--glob", str(hub), "--no-cli"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 0, err + out)
+        self.assertEqual([row["path"] for row in json.loads(out)["results"]],
+                         [adapter.norm_path(str(hub))])
+        self.assertEqual(hub.read_bytes(), original)
+        self.assertEqual(agy.read_bytes(), patched)
+        self.assertEqual(desktop.read_bytes(), patched)
+
     def test_restore_with_exclusions_only_and_missing_binary(self):
         original, agy, hub, desktop = self._patch_group()
         patched = agy.read_bytes()
@@ -443,6 +564,18 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
                 self.assertIn("清单", out)
                 self.assertEqual(self._manifest.read_text(encoding="utf-8"), invalid)
                 self.assertEqual(Path(self._agy).read_bytes(), original)
+
+        dry_state = Path(self._tmpdir) / "dry-run-state"
+        dry_manifest = dry_state / "backups" / "manifest.json"
+        dry_manifest.parent.mkdir(parents=True)
+        dry_manifest.write_text("{not json", encoding="utf-8")
+        dry_env = {**self._env, "HAKIMI_STATE_DIR": str(dry_state),
+                   "HAKIMI_LINUX_STATE_DIR": str(dry_state)}
+        rc, out, err = _run(["patch", "--binary", self._agy, "--dry-run", "--json"], env=dry_env)
+        self.assertEqual(rc, 0, err + out)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(dry_manifest.read_text(encoding="utf-8"), "{not json")
+        self.assertFalse((dry_manifest.parent / ".manifest.lock").exists())
 
     def test_lock_contention_refuses_writes_but_not_preview(self):
         from unittest import mock

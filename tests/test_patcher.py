@@ -72,6 +72,29 @@ class ContainerParseTests(unittest.TestCase):
         with self.assertRaises(patcher.PatchError):
             patcher.parse_containers(data)
 
+    def test_pe_rejects_truncated_optional_header_and_bounded_certificate_directory(self):
+        data, _ = fixtures.pe64_x64_historical(authenticode=True)
+        pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
+        optional_offset = pe_offset + 24
+
+        truncated = bytearray(data[:optional_offset + 100])
+        with self.assertRaises(patcher.PatchError):
+            patcher.parse_containers(bytes(truncated))
+
+        short_optional = bytearray(data)
+        struct.pack_into("<H", short_optional, pe_offset + 20, 100)
+        with self.assertRaisesRegex(patcher.PatchError, "可选头不完整"):
+            patcher.parse_containers(bytes(short_optional))
+
+        bounded_optional = bytearray(data)
+        old_section_table = optional_offset + 0xF0
+        new_section_table = optional_offset + 112
+        bounded_optional[new_section_table:new_section_table + 80] = \
+            bounded_optional[old_section_table:old_section_table + 80]
+        struct.pack_into("<H", bounded_optional, pe_offset + 20, 112)
+        parsed = patcher.parse_containers(bytes(bounded_optional))[0]
+        self.assertFalse(parsed["pe_meta"]["has_authenticode"])
+
     def test_unknown_container_is_rejected(self):
         with self.assertRaises(patcher.PatchError):
             patcher.parse_containers(b"\x00" * 128)
@@ -83,6 +106,15 @@ class ContainerParseTests(unittest.TestCase):
 
 class AnalyzeAndPatchTests(unittest.TestCase):
     """分析与写入主流程。"""
+
+    def test_hard_candidate_error_beats_pattern_missing_fallback(self):
+        candidates = [
+            (0, {"name": "first"}, {"ok": False, "status": "pattern_missing"}),
+            (1, {"name": "second"}, {"ok": False, "status": "corrupted_allowed_tiers"}),
+        ]
+        selected = patcher.select_region_candidate(candidates)
+        self.assertEqual(selected[1]["name"], "second")
+        self.assertEqual(selected[2]["status"], "corrupted_allowed_tiers")
 
     def _assert_x64_branch_patch(self, data, meta, key="inel_branch"):
         buf = bytearray(data)

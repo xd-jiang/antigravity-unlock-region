@@ -400,6 +400,28 @@ class BackupRestoreTests(TempHomeTestCase):
             fh.write("{not json")
         self.assertEqual(adapter.load_manifest()["entries"], {})
 
+    def test_strict_manifest_rejects_bad_version_paths_and_digests(self):
+        target = self.write_file(os.path.join(self.tmp, "bin", "agy"), b"original")
+        key = adapter.norm_path(target)
+        backup = os.path.join(self.tmp, "backup.orig")
+        entry = {"backup": backup, "original_sha256": "a" * 64,
+                 "patched_sha256": "b" * 64}
+        invalid_manifests = [
+            {"version": 2, "entries": {key: entry}},
+            {"version": True, "entries": {key: entry}},
+            {"version": 1, "entries": {"relative/agy": entry}},
+            {"version": 1, "entries": {key: {**entry, "backup": "relative.orig"}}},
+            {"version": 1, "entries": {key: {**entry, "original_sha256": "bad"}}},
+            {"version": 1, "entries": {key: {**entry, "patched_sha256": None}}},
+        ]
+        path = adapter.manifest_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for manifest in invalid_manifests:
+            with self.subTest(manifest=manifest):
+                adapter.save_manifest(manifest)
+                with self.assertRaises(adapter.AdapterError):
+                    adapter.load_manifest(strict=True)
+
     def test_manifest_key_is_normalized(self):
         """Windows 下大小写不同的同一路径必须命中同一条记录。"""
         target = self.write_file(os.path.join(self.tmp, "bin", "agy"), b"X" * 40)

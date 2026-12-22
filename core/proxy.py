@@ -136,7 +136,7 @@ def normalize_proxy_url(raw, default_protocol="", allow_socks_alias=False):
         return None
 
     scheme = parsed.scheme.lower()
-    if scheme not in ALLOWED_PROTOCOLS:
+    if scheme not in ALLOWED_PROTOCOLS or parsed.netloc.count("@") > 1:
         return None
     if parsed.path and parsed.path != "/":
         return None
@@ -357,15 +357,23 @@ def build_target_env(base_env, spec, for_desktop=False):
                 env.pop("GODEBUG", None)
         return env
 
-    if (spec and spec.get("direct")) or env.get(MANAGED_SPEC_ENV):
-        for key in PROXY_ENV_ALL_KEYS:
+    if (spec and spec.get("direct")) or any(
+            key.upper() == MANAGED_SPEC_ENV for key in env):
+        proxy_keys = {key.upper() for key in PROXY_ENV_ALL_KEYS}
+        proxy_keys.add(MANAGED_SPEC_ENV)
+        for key in list(env):
+            if key.upper() in proxy_keys:
+                env.pop(key, None)
+        godebug_keys = [key for key in env if key.upper() == "GODEBUG"]
+        existing_godebug = next(
+            (env[key] for key in godebug_keys if key == "GODEBUG"),
+            env[godebug_keys[0]] if godebug_keys else "",
+        )
+        for key in godebug_keys:
             env.pop(key, None)
-        env.pop(MANAGED_SPEC_ENV, None)
-        cleaned = merge_godebug_http1(env.get("GODEBUG", ""), False)
+        cleaned = merge_godebug_http1(existing_godebug, False)
         if cleaned:
             env["GODEBUG"] = cleaned
-        else:
-            env.pop("GODEBUG", None)
     return env
 
 
@@ -690,7 +698,8 @@ def _parse_https_verify_url(raw_url):
         return None
     try:
         parsed = urlsplit(value)
-        if parsed.scheme.lower() != "https" or not parsed.hostname:
+        if (parsed.scheme.lower() != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None):
             return None
         port = parsed.port
     except (TypeError, ValueError):
@@ -1502,9 +1511,9 @@ def is_our_wrapper(path):
         return False
     try:
         with open(path, "rb") as fh:
-            head = fh.read(512)
-        return WRAPPER_MARKER.encode("utf-8") in head
-    except OSError:
+            lines = fh.read(512).splitlines()
+        return (len(lines) >= 2 and lines[1].decode("utf-8", "strict") == WRAPPER_MARKER)
+    except (OSError, UnicodeError):
         return False
 
 
@@ -1894,7 +1903,7 @@ def xdg_desktop_dir():
 
 def _desktop_exec_arg(value):
     """按 Desktop Entry Exec 语法引用单个参数(不使用 shell quoting)。"""
-    text = os.path.abspath(value) if os.path.isabs(value) else str(value)
+    text = os.path.abspath(os.path.expanduser(value))
     if any(ord(char) < 0x20 or ord(char) == 0x7f for char in text):
         raise ValueError("桌面 Exec 参数包含控制字符")
     escaped = (text.replace("\\", "\\\\")
@@ -1907,6 +1916,9 @@ def _desktop_exec_arg(value):
 
 def build_desktop_entry_content(*, script_path, icon="antigravity", debug_port=False, desktop_bin=""):
     """生成受托管标记保护的 Linux .desktop 直启文件内容。"""
+    icon = str(icon or "antigravity")
+    if any(ord(char) < 0x20 or ord(char) == 0x7f for char in icon):
+        raise ValueError("桌面图标字段包含控制字符")
     cmd_parts = ["/usr/bin/env", "python3", _desktop_exec_arg(script_path), "proxy", "desktop"]
     if debug_port:
         cmd_parts.append("--debug-port")
@@ -1932,12 +1944,12 @@ def build_desktop_entry_content(*, script_path, icon="antigravity", debug_port=F
 
 
 def is_managed_desktop_file(path):
-    """确认 .desktop 文件带有本工具托管标记，防止误删用户自有快捷方式。"""
+    """确认 .desktop 文件包含独立托管标记行,防止误删用户自有快捷方式。"""
     if not os.path.isfile(path):
         return False
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            return DESKTOP_MANAGED_MARKER in fh.read()
+            return any(line.rstrip("\r\n") == DESKTOP_MANAGED_MARKER for line in fh)
     except OSError:
         return False
 
@@ -2065,6 +2077,8 @@ def render_env_exports(spec, shell, unset=False):
             lines.append("unset GODEBUG")
         return "\n".join(lines)
 
+    if spec and spec.get("direct"):
+        return render_env_exports(None, shell, unset=True)
     updates = build_proxy_env_updates(spec, os.environ.get("GODEBUG", ""))
     if shell == "fish":
         return "\n".join(f"set -gx {k} {shlex.quote(v)};" for k, v in updates.items())

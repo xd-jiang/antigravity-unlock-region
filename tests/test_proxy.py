@@ -40,6 +40,10 @@ class _EchoTarget:
         self.cert_dir = tempfile.mkdtemp(prefix="hakimi-cert-")
         self.cert = os.path.join(self.cert_dir, "cert.pem")
         self._make_cert()
+        if self.cert is None:
+            self.sock.close()
+            shutil.rmtree(self.cert_dir, ignore_errors=True)
+            raise unittest.SkipTest("openssl 不可用,无法生成自签证书")
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.ctx.load_cert_chain(self.cert)
         self._stop = False
@@ -98,6 +102,9 @@ class _EchoTarget:
             self.sock.close()
         except OSError:
             pass
+        if hasattr(self, "thread"):
+            self.thread.join(timeout=1)
+        shutil.rmtree(self.cert_dir, ignore_errors=True)
 
 
 class _ConnectProxy:
@@ -114,7 +121,8 @@ class _ConnectProxy:
         self.password = password
         self.last_connect = None
         self._stop = False
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
 
     def _serve(self):
         while not self._stop:
@@ -182,6 +190,19 @@ class _ConnectProxy:
         t2.start()
         t1.join(10)
         t2.join(10)
+        for sock in (a, b):
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=1)
 
 
 class _Socks5Proxy:
@@ -199,7 +220,8 @@ class _Socks5Proxy:
         self.force_remote_dns = force_remote_dns
         self.last_atyp = None
         self._stop = False
-        threading.Thread(target=self._serve, daemon=True).start()
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
 
     def _serve(self):
         while not self._stop:
@@ -249,9 +271,8 @@ class _Socks5Proxy:
                 conn.sendall(b"\x05\x08\x00\x01" + b"\x00" * 6)
                 return
             port = struct.unpack("!H", conn.recv(2))[0]
-            if self.force_remote_dns:
-                # 远端 DNS 模式下仍按域名连接:测试专用,直接解析
-                pass
+            if host == "localhost":
+                host = "127.0.0.1"
             upstream = socket.create_connection((host, port), timeout=10)
             conn.sendall(b"\x05\x00\x00\x01" + socket.inet_aton("127.0.0.1") + struct.pack("!H", port))
             _ConnectProxy._pipe(conn, upstream)
@@ -262,6 +283,14 @@ class _Socks5Proxy:
                 conn.close()
             except OSError:
                 pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=1)
 
 
 class _TlsConnectProxy(_ConnectProxy):
@@ -344,6 +373,9 @@ class UrlNormalizationTests(unittest.TestCase):
     def test_rejects_invalid_port(self):
         self.assertIsNone(proxy_mod.normalize_proxy_url("http://127.0.0.1:0"))
         self.assertIsNone(proxy_mod.normalize_proxy_url("http://127.0.0.1:99999"))
+
+    def test_rejects_multiple_raw_userinfo_separators(self):
+        self.assertIsNone(proxy_mod.normalize_proxy_url("http://user@shadow@host.example:8080"))
 
     def test_rejects_empty_host(self):
         self.assertIsNone(proxy_mod.normalize_proxy_url("http://:7897"))
@@ -541,6 +573,7 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_http_connect_proxy_verified(self):
         proxy = _ConnectProxy()
+        self.addCleanup(proxy.close)
         result = proxy_mod.probe_proxy(
             f"http://127.0.0.1:{proxy.port}", verify_url=f"https://127.0.0.1:{self.target.port}/",
         )
@@ -558,6 +591,7 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_http_connect_with_credentials_succeeds(self):
         proxy = _ConnectProxy(require_auth=True, username="user", password="secret")
+        self.addCleanup(proxy.close)
         result = proxy_mod.probe_proxy(
             f"http://user:secret@127.0.0.1:{proxy.port}",
             verify_url=f"https://127.0.0.1:{self.target.port}/",
@@ -567,16 +601,27 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_socks5_proxy_verified(self):
         proxy = _Socks5Proxy()
-        result = proxy_mod.probe_proxy(
-            f"socks5://127.0.0.1:{proxy.port}", verify_url=f"https://127.0.0.1:{self.target.port}/",
-        )
+        self.addCleanup(proxy.close)
+        original_getaddrinfo = socket.getaddrinfo
+
+        def resolve_localhost_to_ipv4(host, *args, **kwargs):
+            # 回环目标夹具仅监听 IPv4;固定解析结果,避免平台把 ::1 排在首位。
+            if host == "localhost":
+                host = "127.0.0.1"
+            return original_getaddrinfo(host, *args, **kwargs)
+
+        with mock.patch.object(socket, "getaddrinfo", side_effect=resolve_localhost_to_ipv4):
+            result = proxy_mod.probe_proxy(
+                f"socks5://127.0.0.1:{proxy.port}", verify_url=f"https://localhost:{self.target.port}/",
+            )
         self.assertTrue(result["reachable"], result.get("error"))
-        # socks5:// 使用 IP 直连
+        # socks5:// 同样的 localhost 在代理前解析为 IP。
         self.assertEqual(proxy.last_atyp, 0x01)
 
     def test_socks5h_forces_remote_dns(self):
         """socks5h 必须以域名方式交给代理解析。"""
         proxy = _Socks5Proxy()
+        self.addCleanup(proxy.close)
         result = proxy_mod.probe_proxy(
             f"socks5h://127.0.0.1:{proxy.port}", verify_url=f"https://localhost:{self.target.port}/",
         )
@@ -585,6 +630,7 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_socks5_auth_failure_reports_needs_auth(self):
         proxy = _Socks5Proxy(require_auth=True, username="u", password="p")
+        self.addCleanup(proxy.close)
         result = proxy_mod.probe_proxy(
             f"socks5://127.0.0.1:{proxy.port}", verify_url=f"https://127.0.0.1:{self.target.port}/",
         )
@@ -593,6 +639,7 @@ class LoopbackProxyTests(unittest.TestCase):
 
     def test_socks5_auth_success(self):
         proxy = _Socks5Proxy(require_auth=True, username="u", password="p")
+        self.addCleanup(proxy.close)
         result = proxy_mod.probe_proxy(
             f"socks5://u:p@127.0.0.1:{proxy.port}", verify_url=f"https://127.0.0.1:{self.target.port}/",
         )
@@ -603,6 +650,7 @@ class LoopbackProxyTests(unittest.TestCase):
         if not self.has_cert:
             self.skipTest("openssl 不可用,无法生成自签证书")
         proxy = _TlsConnectProxy(self.target)
+        self.addCleanup(proxy.close)
         ca_file = self.target.cert
         result = proxy_mod.probe_proxy(
             f"https://127.0.0.1:{proxy.port}", verify_url=f"https://127.0.0.1:{self.target.port}/",
@@ -615,6 +663,9 @@ class LoopbackProxyTests(unittest.TestCase):
         result = proxy_mod.probe_proxy("not-a-proxy")
         self.assertFalse(result["ok"])
         self.assertIn("代理地址无效", result["error"])
+
+    def test_verify_url_rejects_userinfo(self):
+        self.assertIsNone(proxy_mod.valid_https_verify_url("https://user:secret@example.test/"))
 
     def test_non_https_verify_url_rejected(self):
         result = proxy_mod.probe_proxy("http://127.0.0.1:1", verify_url="http://example.com/")
@@ -652,6 +703,7 @@ class DetectLocalProxyTests(unittest.TestCase):
     def test_detect_finds_running_local_proxy(self):
         """本地代理端口被探测到时,必须进入候选列表。"""
         proxy = _ConnectProxy()
+        self.addCleanup(proxy.close)
         with mock.patch.dict(os.environ, {"AGY_PROXY_NO_SYSTEM": "1"}, clear=False):
             detected = proxy_mod.detect_local_proxies(
                 verify_url=f"https://127.0.0.1:{self.target.port}/",
@@ -919,6 +971,36 @@ class DesktopLaunchTests(unittest.TestCase):
             plan = proxy_mod.launch_desktop("/opt/antigravity/antigravity", spec, dry_run=True)
         self.assertNotIn("secret", json_dump(plan))
 
+    def test_managed_markers_must_be_exact_lines(self):
+        with tempfile.TemporaryDirectory(prefix="hakimi-marker-") as td:
+            wrapper = os.path.join(td, "agy")
+            desktop = os.path.join(td, "app.desktop")
+            with open(wrapper, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n# note: # agy-proxy-wrapper\n")
+            with open(desktop, "w", encoding="utf-8") as fh:
+                fh.write("[Desktop Entry]\nComment=X-Agy-Proxy-Managed=true\n")
+            self.assertFalse(proxy_mod.is_our_wrapper(wrapper))
+            self.assertFalse(proxy_mod.is_managed_desktop_file(desktop))
+
+            with open(wrapper, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n# agy-proxy-wrapper\n")
+            with open(desktop, "w", encoding="utf-8") as fh:
+                fh.write("[Desktop Entry]\nX-Agy-Proxy-Managed=true\n")
+            self.assertTrue(proxy_mod.is_our_wrapper(wrapper))
+            self.assertTrue(proxy_mod.is_managed_desktop_file(desktop))
+
+    def test_desktop_entry_uses_absolute_quoted_paths_and_rejects_control_chars(self):
+        script = "/tmp/tool dir/unlock-region.py"
+        binary = "/tmp/app dir/Antigravity"
+        content = proxy_mod.build_desktop_entry_content(
+            script_path=script, desktop_bin=binary,
+        )
+        self.assertIn(f'"{script}"', content)
+        self.assertIn(f'--app "{binary}"', content)
+        self.assertIn("X-Agy-Proxy-Managed=true", content)
+        with self.assertRaises(ValueError):
+            proxy_mod.build_desktop_entry_content(script_path=script, icon="safe\nExec=bad")
+
     def test_macos_desktop_binary_path(self):
         with mock.patch.object(proxy_mod.sys, "platform", "darwin"):
             with mock.patch.object(proxy_mod.os.path, "isfile", side_effect=lambda p: p.endswith("Contents/MacOS/Antigravity")):
@@ -974,6 +1056,26 @@ class ShellExportTests(unittest.TestCase):
                 self.assertEqual(proxy_mod.discover_agy_binary(), real_bin)
         finally:
             shutil.rmtree(td, ignore_errors=True)
+
+    def test_explicit_direct_export_clears_managed_proxy_settings(self):
+        spec = proxy_mod.build_proxy_spec("", enabled=False, direct=True)
+        for shell in ("sh", "fish", "powershell", "cmd"):
+            with self.subTest(shell=shell):
+                out = proxy_mod.render_env_exports(spec, shell)
+                self.assertIn("HTTP_PROXY", out)
+                self.assertIn("HAKIMI_PROXY_SPEC", out)
+
+    def test_windows_direct_env_removes_mixed_case_proxy_keys_only(self):
+        base = {
+            "hTtP_pRoXy": "http://old.proxy",
+            "hAkImI_pRoXy_sPeC": "managed",
+            "Unrelated_Key": "preserved",
+            "gOdEbUg": "other=1,http2client=0",
+        }
+        spec = proxy_mod.build_proxy_spec("", enabled=False, direct=True)
+        with mock.patch.object(proxy_mod.os, "name", "nt"):
+            result = proxy_mod.build_target_env(base, spec)
+        self.assertEqual(result, {"Unrelated_Key": "preserved", "GODEBUG": "other=1"})
 
     def test_unset_removes_all(self):
         out = proxy_mod.render_env_exports(None, "sh", unset=True)
