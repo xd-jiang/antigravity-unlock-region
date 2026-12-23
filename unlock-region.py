@@ -111,12 +111,15 @@ def cmd_status(args: argparse.Namespace) -> int:
     summary = _summarize(targets)
     if args.json:
         print(json.dumps(_json_safe({
-            "ok": True,
+            "ok": bool(targets and summary["unpatched"] == 0 and summary["failed"] == 0),
             "version": TOOL_VERSION,
             "state_dir": platform_adapter.state_dir(),
             "targets": targets,
             "summary": summary,
         }), ensure_ascii=False, indent=2))
+        return 0 if (targets and summary["unpatched"] == 0 and summary["failed"] == 0) else 1
+
+    if getattr(args, "quiet", False):
         return 0 if (targets and summary["unpatched"] == 0 and summary["failed"] == 0) else 1
 
     plat = platform_adapter.detect_platform()
@@ -255,6 +258,14 @@ def _run_patch_targets_locked(args, quiet=True):
                     platform_adapter.stop_processes(pids)
                     import time as _time
                     _time.sleep(0.5)
+                    remaining = platform_adapter.running_pids_for_paths({os.path.normcase(real)}).get(os.path.normcase(real), [])
+                    if remaining:
+                        failed += 1
+                        message = f"无法停止占用进程: {','.join(str(pid) for pid in remaining)}"
+                        results.append({"path": path, "ok": False, "status": "stop_failed", "error": message})
+                        if not quiet:
+                            print(f"[failed]  {path}  {message}", file=sys.stderr)
+                        continue
                 except (OSError, platform_adapter.AdapterError) as exc:
                     failed += 1
                     results.append({"path": path, "ok": False, "status": "stop_failed", "error": str(exc)})
@@ -404,6 +415,13 @@ def cmd_patch(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _resolve_restore_key(path):
+    """Normalize restore paths, resolving supported Homebrew wrappers."""
+    expanded = os.path.abspath(os.path.expanduser(path))
+    resolved = platform_adapter.resolve_homebrew_agy_wrapper(os.path.realpath(expanded))
+    return platform_adapter.norm_path(resolved or expanded)
+
+
 def _restore_target_scope(entries, args):
     """按 restore 的显式路径、glob 和类别排除项选择清单条目。"""
     binaries = list(getattr(args, "binary", None) or [])
@@ -434,13 +452,13 @@ def _restore_target_scope(entries, args):
 
     positive_filters = bool(binaries or patterns)
     wanted_exact = {
-        platform_adapter.norm_path(p)
+        _resolve_restore_key(p)
         for p in binaries
         if p
     }
     normalized_patterns = [os.path.abspath(os.path.expanduser(p)) for p in patterns if p]
     glob_matches = {
-        platform_adapter.norm_path(path)
+        _resolve_restore_key(path)
         for pattern in normalized_patterns
         for path in glob_module.glob(pattern, recursive=True)
     }
@@ -465,7 +483,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
             binaries = list(getattr(args, "binary", None) or [])
             missing = []
             for path in binaries:
-                key = platform_adapter.norm_path(path)
+                key = _resolve_restore_key(path)
                 if key not in entries:
                     missing.append(os.path.abspath(os.path.expanduser(path)))
 
@@ -492,7 +510,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
             selected_keys = {platform_adapter.norm_path(real) for real, _meta in selected}
             for path in missing:
                 # binary 是精确范围;缺失路径必须明确报告,不能静默扩大到全部条目。
-                if platform_adapter.norm_path(path) not in selected_keys:
+                if _resolve_restore_key(path) not in selected_keys:
                     failed += 1
                     results.append({"path": path, "ok": False, "error": "没有备份记录"})
 
@@ -501,7 +519,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
                     restore_result = platform_adapter.restore_from_backup(
                         real, manifest, force=getattr(args, "force", False)
                     )
-                except platform_adapter.AdapterError as exc:
+                except (OSError, platform_adapter.AdapterError) as exc:
                     failed += 1
                     results.append({"path": real, "ok": False, "error": str(exc)})
                     if not quiet:
@@ -554,7 +572,23 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         # manifest.json 通过原子替换发布；doctor 只读,不应为了诊断创建锁文件。
         manifest = platform_adapter.load_manifest(strict=True)
-        scoped_entries = _restore_target_scope(manifest.get("entries", {}), args)
+        manifest_entries = manifest.get("entries", {})
+        scoped_entries = _restore_target_scope(manifest_entries, args)
+        # Every discovered patched target must have a matching recovery record.
+        # Otherwise doctor would report a healthy state that restore cannot fulfill.
+        for target in targets:
+            if target.get("status") != "patched":
+                continue
+            key = platform_adapter.norm_path(target.get("real_path", ""))
+            entry = manifest_entries.get(key)
+            if not isinstance(entry, dict):
+                backup_ok = False
+                backup_issues.append(f"{target.get('real_path')}: 缺少备份记录")
+                continue
+            expected_patched = entry.get("patched_sha256")
+            if target.get("sha256") and expected_patched and target["sha256"] != expected_patched:
+                backup_ok = False
+                backup_issues.append(f"{target.get('real_path')}: 当前文件摘要与备份记录不一致")
         for real, meta in scoped_entries:
             if not isinstance(meta, dict):
                 backup_ok = False
@@ -619,11 +653,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 def cmd_up(args: argparse.Namespace) -> int:
     """自动补丁 → 自动探测并验证代理 → 强制 HTTP/1.1 → 启动桌面端。"""
     plat = platform_adapter.detect_platform()
-    quiet = bool(args.json)
+    as_json = bool(args.json)
+    quiet = bool(args.json or getattr(args, "quiet", False))
     dry_run = bool(getattr(args, "dry_run", False))
 
     if not quiet:
         print(f"hakimi v{TOOL_VERSION}  up  {plat.os_name}/{plat.arch}")
+
+    proxy_enabled = not getattr(args, "no_proxy", False)
+    if proxy_enabled:
+        try:
+            if getattr(args, "proxy", None) and not proxy_mod.normalize_proxy_url(args.proxy):
+                raise proxy_mod.ProxyError("无效的代理地址")
+            if getattr(args, "bypass", None) is not None and not proxy_mod.normalize_proxy_bypass(args.bypass):
+                raise proxy_mod.ProxyError("无效的 bypass 规则")
+            if getattr(args, "verify_url", None) and proxy_mod.valid_https_verify_url(args.verify_url) is None:
+                raise proxy_mod.ProxyError("验证地址无效,必须是有效的 https:// URL")
+        except (ValueError, proxy_mod.ProxyError) as exc:
+            message = _proxy_error_text(exc)
+            _emit({"ok": False, "error": message}, as_json, lambda _d: print(message, file=sys.stderr))
+            return 2
 
     # ── 阶段 1：地区解锁补丁 ────────────────────────────────────────────
     patch_results, patch_failed, patch_exit = _run_patch_targets(args, quiet=quiet)
@@ -632,14 +681,20 @@ def cmd_up(args: argparse.Namespace) -> int:
             print("[warn] 未发现可补丁的目标，跳过解锁阶段。")
 
     # ── 阶段 2：代理探测与配置 ──────────────────────────────────────────
-    proxy_enabled = not getattr(args, "no_proxy", False)
     spec = proxy_mod.build_proxy_spec("", enabled=False, direct=True) if not proxy_enabled else None
     proxy_source = "none"
     direct_ok = False
     if proxy_enabled:
         try:
-            spec, proxy_source = _resolve_proxy_from_args(args, default_force_http1=True)
+            spec, proxy_source = _resolve_proxy_from_args(args)
         except (ValueError, proxy_mod.ProxyError) as exc:
+            # Explicit proxy arguments are configuration errors, not a reason
+            # to silently fall back to direct connectivity.
+            if (getattr(args, "proxy", None) or getattr(args, "bypass", None) is not None
+                    or getattr(args, "verify_url", None)):
+                message = _proxy_error_text(exc)
+                _emit({"ok": False, "error": message}, as_json, lambda _d: print(message, file=sys.stderr))
+                return 2
             if not quiet:
                 print(f"[warn] 代理配置错误: {exc}", file=sys.stderr)
             spec = None
@@ -680,22 +735,27 @@ def cmd_up(args: argparse.Namespace) -> int:
             if not quiet:
                 print("[launch]  未找到 Antigravity 桌面端")
         else:
-            result = proxy_mod.launch_desktop(
-                desktop_bin,
-                spec or proxy_mod.build_proxy_spec("", enabled=False),
-                dry_run=False,
-            )
+            try:
+                result = proxy_mod.launch_desktop(
+                    desktop_bin,
+                    spec or proxy_mod.build_proxy_spec("", enabled=False),
+                    dry_run=False,
+                )
+            except OSError as exc:
+                result = {"error": f"启动桌面端失败: {exc}"}
             launch["launched"] = bool(result.get("pid"))
             launch["pid"] = result.get("pid")
+            if result.get("error"):
+                launch["error"] = result["error"]
             if not quiet:
                 if result.get("pid"):
                     print(f"[launch]  已启动 Antigravity (PID {result['pid']})")
                 else:
-                    print("[launch]  启动失败", file=sys.stderr)
+                    print(f"[launch]  {result.get('error') or '启动失败'}", file=sys.stderr)
 
     # ── 汇总报告与退出码 ────────────────────────────────────────────────
     proxy_ok = (not proxy_enabled) or bool(spec and spec.get("enabled")) or direct_ok
-    ok = patch_exit in (0, 3) and proxy_ok
+    ok = patch_exit in (0, 3) and proxy_ok and not launch.get("error")
     report = {
         "ok": ok,
         "dry_run": dry_run,
@@ -709,7 +769,7 @@ def cmd_up(args: argparse.Namespace) -> int:
         },
         "launch": launch,
     }
-    if quiet:
+    if as_json:
         print(json.dumps(_json_safe(report), ensure_ascii=False, indent=2))
     return 0 if ok else 1
 
@@ -882,7 +942,9 @@ def _proxy_test(args: argparse.Namespace) -> int:
         cfg = proxy_mod.load_config()
         raw_url = cfg.get("url", "")
     if not raw_url:
-        print("请指定代理地址：proxy test <URL>", file=sys.stderr)
+        message = "请指定代理地址：proxy test <URL>"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 2
 
     result = proxy_mod.probe_proxy(
@@ -996,7 +1058,10 @@ def _proxy_env(args: argparse.Namespace) -> int:
     shell = getattr(args, "shell", None) or proxy_mod.detect_shell()
     if getattr(args, "unset", False):
         output = proxy_mod.render_env_exports(None, shell, unset=True)
-        print(output)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "shell": shell, "commands": output}, ensure_ascii=False, indent=2))
+        else:
+            print(output)
         return 0
     try:
         spec, _ = _resolve_proxy_from_args(args)
@@ -1006,7 +1071,11 @@ def _proxy_env(args: argparse.Namespace) -> int:
               lambda _data: print(message, file=sys.stderr))
         return 2
     if spec.get("direct"):
-        print(proxy_mod.render_env_exports(spec, shell))
+        output = proxy_mod.render_env_exports(spec, shell)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "shell": shell, "commands": output}, ensure_ascii=False, indent=2))
+        else:
+            print(output)
         return 0
     if not spec.get("enabled"):
         message = "未启用或未检测到可用代理"
@@ -1014,7 +1083,10 @@ def _proxy_env(args: argparse.Namespace) -> int:
               lambda _data: print(f"# {message}", file=sys.stderr))
         return 1
     output = proxy_mod.render_env_exports(spec, shell)
-    print(output)
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": True, "shell": shell, "commands": output}, ensure_ascii=False, indent=2))
+    else:
+        print(output)
     return 0
 
 
@@ -1022,16 +1094,21 @@ def _proxy_agy(args: argparse.Namespace) -> int:
     try:
         agy_bin = proxy_mod.discover_agy_binary(getattr(args, "binary", None))
     except (FileNotFoundError, ValueError) as exc:
-        print(str(exc), file=sys.stderr)
+        _emit({"ok": False, "error": str(exc)}, bool(getattr(args, "json", False)),
+              lambda _d: print(str(exc), file=sys.stderr))
         return 1
     if not agy_bin:
-        print("未找到 agy CLI 二进制（可通过 --binary 或 AGY_CLI_BIN 指定）。", file=sys.stderr)
+        message = "未找到 agy CLI 二进制（可通过 --binary 或 AGY_CLI_BIN 指定）。"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 1
 
     try:
         spec, source = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
-        print(_proxy_error_text(exc), file=sys.stderr)
+        message = _proxy_error_text(exc)
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 2
 
     extra = list(getattr(args, "extra_args", None) or [])
@@ -1073,12 +1150,16 @@ def _proxy_desktop(args: argparse.Namespace) -> int:
     cfg = proxy_mod.load_config()
     desktop_bin = proxy_mod.discover_desktop_binary(getattr(args, "app", None))
     if not desktop_bin:
-        print("未找到 Antigravity 桌面端二进制。", file=sys.stderr)
+        message = "未找到 Antigravity 桌面端二进制。"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 1
     try:
         spec, source = _resolve_proxy_from_args(args)
     except (ValueError, proxy_mod.ProxyError) as exc:
-        print(_proxy_error_text(exc), file=sys.stderr)
+        message = _proxy_error_text(exc)
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 2
 
     extra = list(getattr(args, "extra_args", None) or [])
@@ -1101,9 +1182,15 @@ def _proxy_desktop(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
 
-    result = proxy_mod.launch_desktop(
-        desktop_bin, spec, extra, dry_run=dry_run, debug_port=use_debug_port,
-    )
+    try:
+        result = proxy_mod.launch_desktop(
+            desktop_bin, spec, extra, dry_run=dry_run, debug_port=use_debug_port,
+        )
+    except OSError as exc:
+        message = f"启动桌面端失败: {exc}"
+        _emit({"ok": False, "error": message, "command": desktop_bin},
+              bool(getattr(args, "json", False)), lambda _d: print(message, file=sys.stderr))
+        return 1
     result["source"] = source
     result["restart"] = bool(getattr(args, "restart", False))
     if not dry_run:
@@ -1242,35 +1329,60 @@ def _linux_install_wrapper(args):
     script_path = os.path.abspath(__file__)
 
     if not os.path.exists(agy_path) and not os.path.exists(real_path):
-        print(f"未在 {bin_dir} 找到 agy，请先确认 agy 安装路径或通过 --bin-dir 指定。", file=sys.stderr)
+        message = f"未在 {bin_dir} 找到 agy，请先确认 agy 安装路径或通过 --bin-dir 指定。"
+        _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+              lambda _d: print(message, file=sys.stderr))
         return 1
 
     if proxy_mod.is_our_wrapper(agy_path):
         if not proxy_mod.is_executable_file(real_path):
-            print(f"检测到包装器但缺少真实二进制：{real_path}", file=sys.stderr)
+            message = f"检测到包装器但缺少真实二进制：{real_path}"
+            _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+                  lambda _d: print(message, file=sys.stderr))
             return 1
     else:
         if os.path.exists(real_path) and not getattr(args, "force", False):
-            print(f"{real_path} 已存在（可能是 agy 更新后的旧备份），确认覆盖请加 --force。", file=sys.stderr)
+            message = f"{real_path} 已存在（可能是 agy 更新后的旧备份），确认覆盖请加 --force。"
+            _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+                  lambda _d: print(message, file=sys.stderr))
             return 1
         if not proxy_mod.is_executable_file(agy_path):
-            print(f"目标不可执行：{agy_path}", file=sys.stderr)
+            message = f"目标不可执行：{agy_path}"
+            _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+                  lambda _d: print(message, file=sys.stderr))
             return 1
-        os.replace(agy_path, real_path)
-
-    wrapper_content = proxy_mod.build_agy_wrapper_script(script_path, real_path)
-    fd, tmp = tempfile.mkstemp(prefix=".agy.wrapper.", dir=bin_dir)
-    try:
-        os.chmod(tmp, 0o755)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(wrapper_content)
-        os.replace(tmp, agy_path)
-    finally:
-        if os.path.exists(tmp):
+        # Stage the wrapper before moving the working command.  If publishing
+        # the wrapper fails, put the original command back immediately.
+        wrapper_content = proxy_mod.build_agy_wrapper_script(script_path, real_path)
+        tmp = None
+        moved = False
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".agy.wrapper.", dir=bin_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(wrapper_content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o755)
+            os.replace(agy_path, real_path)
+            moved = True
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+                os.replace(tmp, agy_path)
+                tmp = None
+            except BaseException:
+                if moved and not os.path.exists(agy_path):
+                    os.replace(real_path, agy_path)
+                raise
+        except OSError as exc:
+            message = f"安装代理包装器失败: {exc}"
+            _emit({"ok": False, "error": message}, bool(getattr(args, "json", False)),
+                  lambda _d: print(message, file=sys.stderr))
+            return 1
+        finally:
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     out = {"ok": True, "wrapper": agy_path, "real_binary": real_path}
     _emit(

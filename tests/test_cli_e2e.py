@@ -97,7 +97,7 @@ class ExitCodeTests(unittest.TestCase):
         rc, out, _ = _run(["status", "--json", "--no-cli", "--no-hub", "--no-desktop"], env=env)
         self.assertEqual(rc, 1)
         data = json.loads(out)
-        self.assertTrue(data["ok"])
+        self.assertFalse(data["ok"])
         self.assertEqual(data["targets"], [])
 
     def test_patch_exits_3_when_no_targets(self):
@@ -409,7 +409,7 @@ class LinuxIntegrationTests(unittest.TestCase):
 
     def test_install_and_uninstall_desktop_roundtrip(self):
         fake_app = Path(self._tmpdir) / "antigravity"
-        fake_app.touch()
+        fake_app.touch(mode=0o755)
         rc, out, err = _run(
             ["proxy", "install-desktop", "--app", str(fake_app), "--icon", "antigravity", "--json"],
             env=self._env,
@@ -664,6 +664,192 @@ class UpDryRunPatchLifecycleTest(unittest.TestCase):
         data = json.loads(out)
         self.assertIn("ok", data)
         self.assertTrue(data.get("dry_run"))
+
+    def test_up_invalid_proxy_exits_2_without_patching(self):
+        original = Path(self._agy).read_bytes()
+        rc, out, err = _run(
+            ["up", "--proxy", "http://alice:secret@host:badport", "--no-launch",
+             "--binary", self._agy, "--no-cli", "--no-hub", "--no-desktop", "--json"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 2, err + out)
+        self.assertFalse(json.loads(out)["ok"])
+        self.assertNotIn("secret", out + err)
+        self.assertEqual(Path(self._agy).read_bytes(), original)
+
+        rc, out, err = _run(
+            ["up", "--quiet", "--proxy", "http://host:badport", "--no-launch",
+             "--binary", self._agy, "--no-cli", "--no-hub", "--no-desktop"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 2, err + out)
+        self.assertEqual(out, "")
+        self.assertTrue(err.strip())
+
+    def test_up_respects_saved_no_force_http1(self):
+        rc, out, err = _run(
+            ["proxy", "config", "--proxy", "http://127.0.0.1:7897", "--no-force-http1", "--json"],
+            env=self._env,
+        )
+        self.assertEqual(rc, 0, err + out)
+        with socketserver.TCPServer(("127.0.0.1", 0), socketserver.BaseRequestHandler) as server:
+            port = server.server_address[1]
+            _run(["proxy", "config", "--proxy", f"http://127.0.0.1:{port}", "--no-force-http1", "--json"],
+                 env=self._env)
+            rc, out, err = _run(
+                ["up", "--dry-run", "--no-launch", "--no-cli", "--no-hub", "--no-desktop", "--json"],
+                env=self._env,
+            )
+            self.assertEqual(rc, 0, err + out)
+            report = json.loads(out)
+            self.assertEqual(report["proxy"]["source"], "config")
+            # Status and up agree on saved force_http1=False
+            rc_st, out_st, _ = _run(["proxy", "status", "--json"], env=self._env)
+            self.assertEqual(rc_st, 0)
+            self.assertFalse(json.loads(out_st)["force_http1"])
+
+    def test_doctor_fails_for_patched_target_missing_manifest_or_mismatched_sha(self):
+        scope = ["--binary", self._agy, "--no-cli", "--no-hub", "--no-desktop"]
+        rc, out, err = _run(["patch", "--json", *scope], env=self._env)
+        self.assertEqual(rc, 0, err + out)
+        self._manifest.unlink()
+        rc, out, err = _run(["doctor", "--json", *scope], env=self._env)
+        self.assertEqual(rc, 1, err + out)
+        report = json.loads(out)
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["backup_ok"])
+
+        backup = Path(self._tmpdir) / "fake.orig"
+        backup.write_bytes(b"orig")
+        import hashlib
+        key = adapter.norm_path(self._agy)
+        self._manifest.write_text(json.dumps({
+            "version": 1,
+            "entries": {key: {
+                "backup": str(backup),
+                "original_sha256": hashlib.sha256(b"orig").hexdigest(),
+                "patched_sha256": "0" * 64,
+            }},
+        }), encoding="utf-8")
+        rc, out, err = _run(["doctor", "--json", *scope], env=self._env)
+        self.assertEqual(rc, 1, err + out)
+        self.assertFalse(json.loads(out)["backup_ok"])
+
+    def test_restore_accepts_homebrew_wrapper_path(self):
+        version_dir = Path(self._home) / "Caskroom" / "antigravity-cli" / "1.2.3"
+        wrapper_dir = version_dir / ".homebrew-command-wrappers"
+        wrapper_dir.mkdir(parents=True)
+        real_bin = version_dir / "antigravity"
+        original, _ = fixtures.elf64_x64_historical()
+        real_bin.write_bytes(original)
+        real_bin.chmod(0o755)
+        wrapper = wrapper_dir / "agy"
+        wrapper.write_text(f'#!/bin/bash\nexec "{real_bin}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+
+        rc, out, err = _run(["patch", "--json", "--binary", str(wrapper)], env=self._env)
+        self.assertEqual(rc, 0, err + out)
+        self.assertNotEqual(real_bin.read_bytes(), original)
+
+        rc, out, err = _run(["restore", "--json", "--binary", str(wrapper)], env=self._env)
+        self.assertEqual(rc, 0, err + out)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(real_bin.read_bytes(), original)
+
+    def test_proxy_json_errors_and_env_json_output(self):
+        env_no_bin = {**self._env, "PATH": self._tmpdir}
+        cases = [
+            (["proxy", "test", "--json"], 2),
+            (["proxy", "agy", "--binary", str(Path(self._tmpdir) / "missing-agy"), "--json"], 1),
+            (["proxy", "desktop", "--app", str(Path(self._tmpdir) / "missing"), "--json"], 1),
+            (["proxy", "env", "--proxy", "http://127.0.0.1:7897", "--shell", "sh", "--json"], 0),
+        ]
+        for args, expected_rc in cases:
+            with self.subTest(args=args):
+                rc, out, err = _run(args, env=env_no_bin)
+                self.assertEqual(rc, expected_rc, err + out)
+                data = json.loads(out)
+                self.assertEqual(data["ok"], expected_rc == 0)
+                if expected_rc == 0:
+                    self.assertIn("commands", data)
+
+    def test_batch_restore_preserves_prior_results_on_oserror(self):
+        import argparse
+        import importlib.util
+        from unittest import mock
+
+        _, agy, hub, _ = self._patch_group()
+        spec = importlib.util.spec_from_file_location("unlock_region_restore_test", ENTRY)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+
+        real_restore = adapter.restore_from_backup
+        calls = 0
+
+        def fail_second(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise PermissionError("synthetic permission denied")
+            return real_restore(*args, **kwargs)
+
+        args = argparse.Namespace(
+            json=True, quiet=False, binary=None, glob=None,
+            no_cli=False, no_hub=False, no_desktop=True, force=False,
+        )
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, self._env), \
+             mock.patch.object(adapter, "restore_from_backup", side_effect=fail_second), \
+             redirect_stdout(buf):
+            rc = cli.cmd_restore(args)
+        self.assertEqual(rc, 1)
+        data = json.loads(buf.getvalue())
+        self.assertFalse(data["ok"])
+        self.assertEqual(len(data["results"]), 2)
+        self.assertTrue(data["results"][0]["ok"])
+        self.assertFalse(data["results"][1]["ok"])
+        self.assertIn("permission denied", data["results"][1]["error"])
+
+    def test_install_wrapper_failure_rolls_back_original_agy(self):
+        import argparse
+        import importlib.util
+        import io
+        from contextlib import redirect_stdout
+        from unittest import mock
+
+        bin_dir = Path(self._tmpdir) / "rollback-bin"
+        bin_dir.mkdir()
+        agy = bin_dir / "agy"
+        original = b"\x7fELF\x02\x01" + b"\x00" * 122
+        agy.write_bytes(original)
+        agy.chmod(0o755)
+
+        spec = importlib.util.spec_from_file_location("unlock_region_wrapper_test", ENTRY)
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+
+        real_replace = os.replace
+        calls = 0
+
+        def fail_second_replace(src, dst):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("synthetic replace failure")
+            return real_replace(src, dst)
+
+        args = argparse.Namespace(bin_dir=str(bin_dir), force=False, json=True)
+        buf = io.StringIO()
+        with mock.patch.object(cli.os, "replace", side_effect=fail_second_replace), \
+             redirect_stdout(buf):
+            rc = cli._linux_install_wrapper(args)
+        self.assertEqual(rc, 1)
+        self.assertFalse(json.loads(buf.getvalue())["ok"])
+        self.assertTrue(agy.exists())
+        self.assertEqual(agy.read_bytes(), original)
+        self.assertFalse((bin_dir / "agy.real").exists())
 
 
 class InstallTimerTest(unittest.TestCase):

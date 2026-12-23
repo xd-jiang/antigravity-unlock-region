@@ -51,7 +51,8 @@ PROXY_ENV_ALL_KEYS = (
 SOURCE_RANK = {"system": 0, "env": 1, "port": 2}
 # 协议优先级:混合端口优先 http://,兼容 Go grpc-go 与 WebSocket
 PROTOCOL_RANK = {"http": 0, "https": 1, "socks5h": 2, "socks5": 3}
-WIN_INET_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+WIN_INET_KEY = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+WIN_INET_REG_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
 UNSAFE_URL_RE = re.compile(r"[\x00-\x1f\x7f\s'\"`\\;$|&<>]")
 UNSAFE_BYPASS_RE = re.compile(r"[\x00-\x1f\x7f'\"`\\$|&<>]")
@@ -330,6 +331,10 @@ def build_proxy_env_updates(spec, base_godebug=""):
     }
     if spec.get("force_http1"):
         updates["GODEBUG"] = merge_godebug_http1(base_godebug, True)
+    elif base_godebug and "http2client=0" in [t.strip() for t in base_godebug.split(",")]:
+        # Explicitly remove a value previously exported by this tool.
+        cleaned = merge_godebug_http1(base_godebug, False)
+        updates["GODEBUG"] = cleaned
     return updates
 
 
@@ -1183,9 +1188,9 @@ def read_system_proxy_candidates(env=None, home_path=None, timeout_s=1.2, wsl=No
 
     if is_wsl:
         host_ip = read_wsl_host_ip() if wsl_host_ip is None else wsl_host_ip
-        reg_out = _run_quiet(["reg.exe", "query", WIN_INET_KEY], timeout_s=timeout_s)
+        reg_out = _run_quiet(["reg.exe", "query", WIN_INET_REG_KEY], timeout_s=timeout_s)
         if not reg_out and os.path.isfile("/mnt/c/Windows/System32/reg.exe"):
-            reg_out = _run_quiet(["/mnt/c/Windows/System32/reg.exe", "query", WIN_INET_KEY], timeout_s=timeout_s)
+            reg_out = _run_quiet(["/mnt/c/Windows/System32/reg.exe", "query", WIN_INET_REG_KEY], timeout_s=timeout_s)
         for item in parse_windows_reg_proxy(reg_out):
             found.append(item)
             # WSL2 NAT 模式下 127.0.0.1 指向子系统,需映射为宿主 IP
@@ -1487,7 +1492,7 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
         if is_tcp_port_open(info["host"], info["port"], timeout_s=0.35):
             return build_proxy_spec(cfg["url"], bypass=final_bypass, force_http1=h1, enabled=True), "config"
         if not cfg.get("auto_detect", True):
-            return build_proxy_spec(cfg["url"], bypass=final_bypass, force_http1=h1, enabled=True), "config-unreachable"
+            return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False), "config-unreachable"
 
     if force_auto or cfg.get("auto_detect", True):
         detected = detect_local_proxies(verify_url=target_url, ca_file=ca_file)
@@ -1496,7 +1501,7 @@ def resolve_effective_proxy(proxy=None, bypass=None, force_http1=None, no_proxy=
             return build_proxy_spec(rec["url"], bypass=final_bypass, force_http1=h1, enabled=True), f"auto:{rec['source']}"
 
     if cfg["url"]:
-        return build_proxy_spec(cfg["url"], bypass=final_bypass, force_http1=h1, enabled=True), "config-fallback"
+        return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False), "config-unreachable"
     return build_proxy_spec("", bypass=final_bypass, force_http1=h1, enabled=False), "none"
 
 
@@ -1715,13 +1720,13 @@ def discover_desktop_binary(explicit=None):
             names = ("Antigravity.exe", "antigravity.exe") if os.name == "nt" else ("antigravity", "Antigravity")
             for name in names:
                 cand = os.path.join(path, name)
-                if os.path.isfile(cand):
+                if is_executable_file(cand):
                     return cand
             mac_bin = os.path.join(path, "Contents", "MacOS", "Antigravity")
-            if os.path.isfile(mac_bin):
+            if is_executable_file(mac_bin):
                 return mac_bin
             return None
-        if os.path.isfile(path):
+        if is_executable_file(path):
             return path
         return None
 
@@ -1778,7 +1783,7 @@ def discover_desktop_binary(explicit=None):
         if real in seen:
             continue
         seen.add(real)
-        if os.path.isfile(p) and not is_our_wrapper(p):
+        if is_executable_file(p) and not is_our_wrapper(p):
             return p
     return None
 
@@ -1853,8 +1858,8 @@ def stop_running_desktop(target_bin):
         return 0
     if sys.platform != "linux" or not hasattr(os, "kill"):
         from core import platform_adapter
-        platform_adapter.stop_processes(main_pids or all_pids)
-        return len(all_pids)
+        stopped = platform_adapter.stop_processes(main_pids or all_pids)
+        return len(stopped)
 
     targets = main_pids or all_pids
     for pid in targets:
@@ -2046,7 +2051,9 @@ def _ps_quote(value):
 
 def render_env_exports(spec, shell, unset=False):
     """渲染四类 shell (sh / fish / powershell / cmd) 环境导出或清除语句。"""
-    cleaned_godebug = merge_godebug_http1(os.environ.get("GODEBUG", ""), False)
+    raw_godebug = os.environ.get("GODEBUG", "")
+    has_http1_token = "http2client=0" in [t.strip() for t in raw_godebug.split(",") if t.strip()]
+    cleaned_godebug = merge_godebug_http1(raw_godebug, False)
     if unset:
         keys = list(PROXY_ENV_ALL_KEYS) + [MANAGED_SPEC_ENV]
         if shell == "fish":
@@ -2073,23 +2080,32 @@ def render_env_exports(spec, shell, unset=False):
         lines = ["unset " + " ".join(keys)]
         if cleaned_godebug:
             lines.append(f"export GODEBUG={shlex.quote(cleaned_godebug)}")
-        elif os.environ.get("GODEBUG") == "http2client=0":
+        elif has_http1_token:
             lines.append("unset GODEBUG")
         return "\n".join(lines)
 
     if spec and spec.get("direct"):
         return render_env_exports(None, shell, unset=True)
-    updates = build_proxy_env_updates(spec, os.environ.get("GODEBUG", ""))
+    updates = build_proxy_env_updates(spec, raw_godebug)
     if shell == "fish":
-        return "\n".join(f"set -gx {k} {shlex.quote(v)};" for k, v in updates.items())
+        return "\n".join(
+            f"set -e {k};" if (k == "GODEBUG" and v == "") else f"set -gx {k} {shlex.quote(v)};"
+            for k, v in updates.items()
+        )
     if shell == "powershell":
         # Windows 环境变量大小写不敏感，去重写入大写规范键
         deduped = _dedupe_env_keys(updates)
-        return "\n".join(f"$env:{k} = {_ps_quote(v)}" for k, v in deduped.items())
+        return "\n".join(
+            f"Remove-Item Env:{k} -ErrorAction SilentlyContinue" if (k == "GODEBUG" and v == "") else f"$env:{k} = {_ps_quote(v)}"
+            for k, v in deduped.items()
+        )
     if shell == "cmd":
         deduped = _dedupe_env_keys(updates)
         return "\n".join(f'set "{k}={v}"' for k, v in deduped.items())
-    return "\n".join(f"export {k}={shlex.quote(v)}" for k, v in updates.items())
+    return "\n".join(
+        f"unset {k}" if (k == "GODEBUG" and v == "") else f"export {k}={shlex.quote(v)}"
+        for k, v in updates.items()
+    )
 
 
 def run_with_proxy(binary, spec, extra_args=None):

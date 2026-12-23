@@ -125,10 +125,12 @@ def _detect_wsl():
 def _detect_gui(os_name):
     """判断是否存在可用的图形会话。"""
     if os_name == "darwin":
-        return True
+        # launchd/SSH sessions may have no WindowServer.
+        return bool(os.environ.get("TERM_SESSION_ID") or os.environ.get("__CFBundleIdentifier")
+                    or os.environ.get("DISPLAY"))
     if os_name == "windows":
         # 无窗口会话(服务账户)时无 GUI
-        return bool(os.environ.get("SESSIONNAME")) or os.name == "nt"
+        return bool(os.environ.get("SESSIONNAME"))
     return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
@@ -149,7 +151,7 @@ def state_dir():
     if sys.platform == "darwin":
         return os.path.join(home_dir(), "Library", "Application Support", "hakimi-unlock")
     base = os.environ.get("XDG_STATE_HOME") or os.path.join(home_dir(), ".local", "state")
-    return os.path.join(base, "hakimi-linux")
+    return os.path.join(os.path.abspath(os.path.expanduser(base)), "hakimi-linux")
 
 
 def config_dir():
@@ -885,15 +887,9 @@ def _stage_write_file(path, data, preserve_mode=True):
             fh.flush()
             os.fsync(fh.fileno())
         if mode is not None:
-            try:
-                os.chmod(tmp, mode)
-            except OSError:
-                pass
+            os.chmod(tmp, mode)
         if _HAS_CHOWN and uid is not None:
-            try:
-                os.chown(tmp, uid, gid)
-            except (OSError, AttributeError):
-                pass
+            os.chown(tmp, uid, gid)
         return tmp
     except BaseException:
         try:
@@ -931,7 +927,8 @@ def commit_staged_write(staged_path, path, expected_sha=None):
     if changed_mode:
         os.chmod(target, mode | stat.S_IWRITE)
     try:
-        _replace_with_retry(staged_path, target)
+        _replace_with_retry(staged_path, target, expected_sha=expected_sha)
+        _sync_directory(os.path.dirname(target) or ".")
     except Exception:
         if changed_mode:
             try:
@@ -951,7 +948,7 @@ def atomic_write(path, data, preserve_mode=True, expected_sha=None):
         discard_staged_write(staged)
 
 
-def _replace_with_retry(tmp, path):
+def _replace_with_retry(tmp, path, expected_sha=None):
     """os.replace,Windows 下遇文件锁做有限退避重试。"""
     delays = (0.15, 0.35, 0.7) if os.name == "nt" else ()
     last_error = None
@@ -959,6 +956,9 @@ def _replace_with_retry(tmp, path):
         if delay:
             time.sleep(delay)
         try:
+            if expected_sha is not None and (not os.path.exists(path)
+                    or sha256_file(path) != expected_sha):
+                raise AdapterError("目标在重试替换期间被更新或改动,拒绝替换")
             os.replace(tmp, path)
             return
         except PermissionError as exc:
@@ -1130,7 +1130,8 @@ def sha256_file(path):
 def make_backup(real_path, original_sha=None):
     """生成只读备份归档并校验 SHA-256。
 
-    备份文件名形如 ``<basename>.<sha12>.orig``。
+    先写入同目录临时文件，再原子发布最终 ``.orig``，避免中断留下
+    同名半成品阻塞后续恢复。
     """
     real_path = _assert_writable_target(real_path)
     os.makedirs(backup_dir(), exist_ok=True)
@@ -1142,20 +1143,29 @@ def make_backup(real_path, original_sha=None):
             raise AdapterError(f"备份文件已存在但内容不匹配或不是常规文件: {dest}")
         _make_backup_readonly(dest)
         return dest
-    fd = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+    fd, tmp = tempfile.mkstemp(prefix=".backup.", dir=backup_dir())
     try:
         with os.fdopen(fd, "wb") as out, open(real_path, "rb") as source:
             shutil.copyfileobj(source, out)
             out.flush()
             os.fsync(out.fileno())
-        if sha256_file(dest) != original_sha:
+        if sha256_file(tmp) != original_sha:
             raise AdapterError(f"备份校验失败: {dest}")
+        os.replace(tmp, dest)
+        tmp = None
         _make_backup_readonly(dest)
         _sync_directory(backup_dir())
     except BaseException:
-        if os.name == "nt":
-            os.chmod(dest, stat.S_IREAD | stat.S_IWRITE)
-        os.unlink(dest)
+        if os.name == "nt" and os.path.exists(dest):
+            try:
+                os.chmod(dest, stat.S_IREAD | stat.S_IWRITE)
+            except OSError:
+                pass
+        if tmp and os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
     return dest
 

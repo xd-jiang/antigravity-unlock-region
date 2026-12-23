@@ -89,14 +89,34 @@ class PlatformDetectionTests(TempHomeTestCase):
     def test_macos_state_dir_uses_application_support(self):
         os.environ.pop("HAKIMI_STATE_DIR", None)
         os.environ.pop("HAKIMI_LINUX_STATE_DIR", None)
-        with mock.patch.object(adapter.sys, "platform", "darwin"):
+        with mock.patch.object(adapter.os, "name", "posix"), \
+             mock.patch.object(adapter.sys, "platform", "darwin"):
             self.assertIn("Application Support", adapter.state_dir())
+
+    def test_relative_xdg_state_home_is_normalized(self):
+        os.environ.pop("HAKIMI_STATE_DIR", None)
+        os.environ.pop("HAKIMI_LINUX_STATE_DIR", None)
+        with mock.patch.object(adapter.os, "name", "posix"), \
+             mock.patch.object(adapter.sys, "platform", "linux"), \
+             mock.patch.dict(os.environ, {"XDG_STATE_HOME": "relative-state"}, clear=False):
+            resolved = adapter.state_dir()
+        self.assertTrue(os.path.isabs(resolved))
+        self.assertEqual(resolved, os.path.join(os.path.abspath("relative-state"), "hakimi-linux"))
 
     def test_gui_detection_linux(self):
         with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
             self.assertTrue(adapter._detect_gui("linux"))
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertFalse(adapter._detect_gui("linux"))
+
+    def test_gui_detection_windows_and_macos(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(adapter._detect_gui("windows"))
+            self.assertFalse(adapter._detect_gui("darwin"))
+        with mock.patch.dict(os.environ, {"SESSIONNAME": "Console"}, clear=True):
+            self.assertTrue(adapter._detect_gui("windows"))
+        with mock.patch.dict(os.environ, {"TERM_SESSION_ID": "session-1"}, clear=True):
+            self.assertTrue(adapter._detect_gui("darwin"))
 
     def test_wsl_detected_from_proc_version(self):
         version = os.path.join(self.tmp, "proc-version")
@@ -182,7 +202,8 @@ class TargetDiscoveryTests(TempHomeTestCase):
         ls = self.write_file(
             os.path.join(self.home, "Applications", "Antigravity.app", "Contents", "Resources", "bin", "language_server")
         )
-        with mock.patch.object(adapter.sys, "platform", "darwin"):
+        with mock.patch.object(adapter.os, "name", "posix"), \
+             mock.patch.object(adapter.sys, "platform", "darwin"):
             found = adapter.discover_targets()
         paths = {t["real_path"] for t in found}
         self.assertIn(os.path.realpath(ls), paths)

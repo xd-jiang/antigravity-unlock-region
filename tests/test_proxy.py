@@ -838,7 +838,9 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
             "    ProxyEnable    REG_DWORD    0x1\n"
             "    ProxyServer    REG_SZ    127.0.0.1:7897\n"
         )
-        with mock.patch.object(proxy_mod, "is_wsl_environment", return_value=True):
+        with mock.patch.object(proxy_mod.os, "name", "posix"), \
+             mock.patch.object(proxy_mod.sys, "platform", "linux"), \
+             mock.patch.object(proxy_mod, "is_wsl_environment", return_value=True):
             with mock.patch.object(proxy_mod, "read_wsl_host_ip", return_value="172.20.0.1"):
                 with mock.patch.object(proxy_mod, "_run_quiet", return_value=reg_out):
                     cands = proxy_mod.read_system_proxy_candidates(
@@ -846,6 +848,36 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settin
                     )
         hosts = {c["host"] for c in cands}
         self.assertIn("172.20.0.1", hosts)
+
+    def test_windows_registry_uses_relative_hkcu_subkey(self):
+        opened = []
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeWinreg:
+            HKEY_CURRENT_USER = "HKCU"
+
+            @staticmethod
+            def OpenKey(root, subkey):
+                opened.append((root, subkey))
+                return FakeKey()
+
+            @staticmethod
+            def QueryValueEx(_key, name):
+                return (1, 4) if name == "ProxyEnable" else ("127.0.0.1:7897", 1)
+
+        with mock.patch.object(proxy_mod.os, "name", "nt"), \
+             mock.patch.dict(proxy_mod.sys.modules, {"winreg": FakeWinreg}):
+            cands = proxy_mod.read_windows_registry_proxy()
+
+        self.assertEqual(opened, [("HKCU", proxy_mod.WIN_INET_KEY)])
+        self.assertFalse(opened[0][1].upper().startswith("HKCU\\"))
+        self.assertEqual(cands[0]["url"], "http://127.0.0.1:7897")
 
 
 # --------------------------------------------------------------------------
@@ -1002,10 +1034,28 @@ class DesktopLaunchTests(unittest.TestCase):
             proxy_mod.build_desktop_entry_content(script_path=script, icon="safe\nExec=bad")
 
     def test_macos_desktop_binary_path(self):
-        with mock.patch.object(proxy_mod.sys, "platform", "darwin"):
-            with mock.patch.object(proxy_mod.os.path, "isfile", side_effect=lambda p: p.endswith("Contents/MacOS/Antigravity")):
+        with mock.patch.object(proxy_mod.os, "name", "posix"), \
+             mock.patch.object(proxy_mod.sys, "platform", "darwin"):
+            with mock.patch.object(proxy_mod.os.path, "isfile", side_effect=lambda p: p.endswith("Contents/MacOS/Antigravity")), \
+                 mock.patch.object(proxy_mod.os, "access", return_value=True):
                 found = proxy_mod.discover_desktop_binary()
         self.assertTrue(found.endswith(os.path.join("Contents", "MacOS", "Antigravity")))
+
+    def test_explicit_desktop_binary_requires_executable_permission(self):
+        td = tempfile.mkdtemp(prefix="hakimi-desk-perm-")
+        try:
+            bin_path = os.path.join(td, "antigravity")
+            with open(bin_path, "wb") as fh:
+                fh.write(b"#!/bin/sh\nexit 0\n")
+            os.chmod(bin_path, 0o644)
+            with mock.patch.object(proxy_mod.os, "name", "posix"):
+                self.assertIsNone(proxy_mod.discover_desktop_binary(bin_path))
+                self.assertIsNone(proxy_mod.discover_desktop_binary(td))
+                os.chmod(bin_path, 0o755)
+                self.assertEqual(proxy_mod.discover_desktop_binary(bin_path), bin_path)
+                self.assertEqual(proxy_mod.discover_desktop_binary(td), bin_path)
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
 
 
 class ShellExportTests(unittest.TestCase):
@@ -1082,6 +1132,19 @@ class ShellExportTests(unittest.TestCase):
         self.assertIn("unset", out)
         self.assertIn("HTTP_PROXY", out)
         self.assertIn("NO_PROXY", out)
+
+    def test_no_force_http1_clears_existing_godebug_http1_token(self):
+        spec = proxy_mod.build_proxy_spec("http://127.0.0.1:7897", force_http1=False)
+        with mock.patch.dict(os.environ, {"GODEBUG": "http2client=0"}, clear=False):
+            self.assertIn("unset GODEBUG", proxy_mod.render_env_exports(spec, "sh"))
+            self.assertIn("set -e GODEBUG;", proxy_mod.render_env_exports(spec, "fish"))
+            self.assertIn("Remove-Item Env:GODEBUG", proxy_mod.render_env_exports(spec, "powershell"))
+            self.assertIn('set "GODEBUG="', proxy_mod.render_env_exports(spec, "cmd"))
+        with mock.patch.dict(os.environ, {"GODEBUG": "asyncpreemptoff=1,http2client=0"}, clear=False):
+            self.assertIn("export GODEBUG=asyncpreemptoff=1", proxy_mod.render_env_exports(spec, "sh"))
+            self.assertIn("set -gx GODEBUG asyncpreemptoff=1;", proxy_mod.render_env_exports(spec, "fish"))
+        with mock.patch.dict(os.environ, {"GODEBUG": " http2client=0,http2client=0 "}, clear=False):
+            self.assertIn("unset GODEBUG", proxy_mod.render_env_exports(None, "sh", unset=True))
 
     def test_shell_detection_returns_known(self):
         self.assertIn(proxy_mod.detect_shell(), ("sh", "fish", "powershell", "cmd"))
